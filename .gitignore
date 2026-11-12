@@ -4,3 +4,4 @@
 *.duckdb.wal
 .DS_Store
 /data
+.Rproj.user
