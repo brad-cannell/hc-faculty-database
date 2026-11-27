@@ -8,7 +8,7 @@ The database stores a current faculty roster and preserves prior status records 
 
 It does not yet track faculty research interests, grants, publications, or other research KPIs. Those belong in later, separate database additions.
 
-## Where the data lives
+## Where the data lives {#where-the-data-lives}
 
 The project working files are stored in Dropbox at `/Users/bradcannell/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database`. The folders have these roles:
 
@@ -35,11 +35,28 @@ Both links are intentionally local and excluded by the shared `.gitignore`. Keep
 ## Update the roster
 
 1.  Edit `data/raw/faculty_roster_clean.csv` in the Dropbox folder.
-2.  Keep one row for each current faculty appointment. Someone with a joint appointment should have one row for each unit.
+2.  Keep one row for each faculty appointment. Someone with a joint appointment should have one row for each unit.
 3.  Use only the allowed tenure-track values: `Tenured`, `Tenure-Track`, or `Professional Practice`.
 4.  Use `TRUE` or `FALSE` for `is_graduate_faculty`.
 5.  Add `CND` in `center_code`, the full center name in `center_name`, and `TRUE` or `FALSE` in `is_primary` when a current CND affiliation applies.
-6.  Treat the CSV as the complete current roster, not a partial update. Removing a current appointment from it closes that appointment in the database on the next load.
+6.  Set `is_active` to `TRUE` for current faculty. A joint appointee needs the same `is_active` value on every row.
+7.  Leave a cell blank when a value is unknown. A blank never erases a value the database already holds.
+
+### Record a new hire
+
+Add a row with `is_active` set to `TRUE`. A new person whose `is_active` is blank is stored with unknown activity status and does not appear as current faculty; the people loader names anyone in that state when it runs.
+
+### Record a departure
+
+Change the person's `is_active` from `TRUE` to `FALSE` and keep the row. On the next load the person leaves the current roster and the Faculty Finder, while their person identifier and appointment history stay in the database. The database records that someone left, not when; no appointment end date is assigned.
+
+Do not delete the row. Deleting a row changes nothing in the database, because a name missing from the roster is not treated as evidence of a departure. The person would keep appearing as current faculty.
+
+If someone returns, change `is_active` back to `TRUE`.
+
+### Remove someone who was added by mistake
+
+`is_active = FALSE` is for people who were faculty and left. Someone who was never faculty (for example, a staff member added in error) should not be in the database at all. The loaders never delete people, so removing one is a manual, one-time correction: back up the database, delete that person's rows from `tenure_status`, `graduate_faculty_status`, and `center_affiliations`, then delete their `people` row, and delete their row from the roster CSV.
 
 ## Rebuild or refresh the database
 
@@ -87,12 +104,12 @@ The app opens `db/faculty.duckdb` through a read-only connection and shows one r
 
 Use `Find faculty` for a case-insensitive partial name search; it is the only search box, so the `Showing <n> current faculty` count always matches the table. You may select more than one Unit or Tenure track; selections within either control use OR logic, while the Unit and Tenure track controls use AND logic within the same current appointment. Graduate-faculty status and `Center or institute` filter people. `Center or institute` offers All, Any center or institute, No center or institute, and each center currently in the database; a center appears there automatically once its affiliations are loaded. `Clear filters` restores the complete current roster.
 
-If the app says that the database cannot be read, close other database viewers or loader sessions and follow the rebuild steps below. If it says the schema is not expected, run all five loader scripts in order and relaunch the app. The detailed technical error remains in the R console for diagnosis.
+If the app says that the database file was not found, this computer has not been set up yet: follow the new-computer steps in [Where the data lives](#where-the-data-lives) and restore a verified backup. If it says that the database could not be read, close other database viewers or loader sessions and relaunch; the detailed error is in the R console. In neither case delete the database and build a new one from the roster; a fresh build loses person identifiers and status history. If the app says the schema is not expected, run all five loader scripts in order and relaunch the app.
 
 ## Refresh the roster while using the Faculty Finder
 
 1.  Close the Faculty Finder and any other DuckDB viewer or writer.
-2.  Update `data/raw/faculty_roster_clean.csv` using the roster rules above.
+2.  Update `data/raw/faculty_roster_clean.csv` using the roster rules above. To record a departure, set `is_active` to `FALSE`; do not delete the row.
 3.  Run the five loader scripts in the documented order.
 4.  Run the read-only checks in [Check the result](#check-the-result). If loader code changed, also run the regression check below.
 5.  Relaunch the Faculty Finder. It opens a new read-only connection to the rebuilt current roster.
@@ -117,7 +134,7 @@ After changing `app/app.R`, `UI_SPEC.md` filter or column rules, or the `v_curre
 RENV_CONFIG_AUTOLOADER_ENABLED=FALSE Rscript tests/test_faculty_finder.R
 ```
 
-The check compares the Finder's filters and displayed columns with independent SQL queries, first on the working database (read-only) and then on a temporary copy with synthetic people for cases the real roster lacks: a joint appointment, extra centers, and a person with no records. It also checks the missing-database, out-of-date-schema, and locked-database messages. It prints `ALL CHECKS PASSED`, or lists each failure and exits with an error. It takes about a minute and does not modify the Dropbox data or the working database. When a planned change alters filter or column behavior, update the test's expectations in the same change.
+The check compares the Finder's filters and displayed columns with independent SQL queries, first on the working database (read-only) and then on a temporary copy with synthetic people for cases the real roster lacks: a joint appointment, extra centers, and a person with no records. It also checks the missing-database, out-of-date-schema, and locked-database states, and that no database message advises a rebuild. It prints `ALL CHECKS PASSED`, or lists each failure and exits with an error. It takes about a minute and does not modify the Dropbox data or the working database. When a planned change alters filter or column behavior, update the test's expectations in the same change.
 
 ## Troubleshooting
 

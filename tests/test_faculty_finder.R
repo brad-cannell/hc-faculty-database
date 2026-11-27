@@ -237,7 +237,11 @@ check(identical(unname(names(center_choices(syn_data)))[4:6], c("Center for Neur
 
 # Error states. The schema check drops center_name from the view, which the
 # revised app needs for the Center or institute dropdown labels.
-check(identical(read_current_faculty(file.path(scratch, "missing.duckdb"))$status, "database_error"), "missing database")
+# A missing file and an unreadable file get different statuses and messages,
+# and neither message may send the user to rebuild from the roster.
+check(identical(read_current_faculty(file.path(scratch, "missing.duckdb"))$status, "database_missing"), "missing database")
+check(!identical(database_missing_message, database_error_message), "missing and unreadable messages differ")
+check(!any(grepl("rebuild", c(database_missing_message, database_error_message), ignore.case = TRUE)), "no message advises a rebuild")
 schema_db <- file.path(scratch, "schema.duckdb")
 invisible(file.copy(synthetic_db, schema_db, overwrite = TRUE))
 con <- DBI::dbConnect(duckdb::duckdb(schema_db))

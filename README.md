@@ -194,6 +194,7 @@ Expected columns:
 | `center_code`         | Center code or short label (optional)           |
 | `center_name`         | Full center name (optional)                     |
 | `is_primary`          | TRUE or FALSE (optional, defaults to FALSE)     |
+| `is_active`           | TRUE (current), FALSE (departed), or blank      |
 
 ### To update data
 
@@ -218,6 +219,8 @@ Expected columns:
     ```
 
 `data_02_load_people.R` is idempotent: rerunning it will not duplicate people. - Existing person + unchanged data -\> no change - Existing person + changed name formatting/casing -\> update - New person -\> insert
+
+Activity status comes from the `is_active` column. To record a departure, change the person's `is_active` to `FALSE` and keep the row; deleting a row does not mark anyone inactive. A blank `is_active` keeps the status the database already holds. See [GUIDE.md](GUIDE.md) for the full roster rules.
 
 ### Joint appointments
 

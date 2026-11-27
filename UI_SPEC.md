@@ -1,6 +1,6 @@
 # Harris College Faculty Finder: Version 0 UI Specification
 
-Status: Approved 2026-07-21. Revised 2026-09-25 after Brad's hands-on review and approved the same day: separate name, unit, and track columns; a general center-or-institute filter and column in place of the CND-only controls; and a single search control.
+Status: Approved 2026-07-21. Revised 2026-09-25 after Brad's hands-on review and approved the same day: separate name, unit, and track columns; a general center-or-institute filter and column in place of the CND-only controls; and a single search control. Revised 2026-11-27 at Brad's request: separate messages for a missing database file and an unreadable or locked one, with the rebuild advice removed.
 
 ## Purpose and boundary
 
@@ -73,7 +73,8 @@ No table column exposes status-history dates, loader-source metadata, notes, or 
 | Initial load | Show a concise loading message while the current roster is read. |
 | No filter matches | Replace the table with `No current faculty match these filters.` Keep the active controls visible and offer `Clear filters`. |
 | Empty current view | State that the current roster returned no rows and direct the user to verify the Dropbox roster and rerun the loader sequence. Do not offer an in-app edit. |
-| Database missing, unreadable, or locked | State that the local database cannot be read, advise closing any other database viewer or loader session, and direct the user to the guide's rebuild steps. Do not show a misleading empty roster. |
+| Database file missing | State that the local database file was not found on this computer and direct the user to the guide's new-computer setup to restore a verified backup. Do not suggest building a new database from the roster, which would lose person identifiers and status history. Do not show a misleading empty roster. |
+| Database unreadable or locked | State that the local database cannot be read, advise closing any other database viewer or loader session and relaunching, and point to the guide's troubleshooting section and the R console. Do not suggest a rebuild. Do not show a misleading empty roster. |
 | Expected view or columns missing | State that the database is not at the expected Version 0 schema and direct the user to run the full loader sequence. |
 
 Technical error details may be written to the local R console for diagnosis, but the visible message must be plain language and must not expose a file-system path or stack trace unnecessarily.

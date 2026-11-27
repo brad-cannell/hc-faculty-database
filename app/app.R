@@ -39,6 +39,16 @@ center_filter_all <- ".all"
 center_filter_any <- ".any"
 center_filter_none <- ".none"
 
+# On-screen messages for the two database failures. They are separate because
+# the fixes differ: a missing file means this computer was never set up (the
+# database lives outside Git and Dropbox), while an unreadable file is usually
+# locked by another session. Neither message suggests rebuilding from the
+# roster, which would regenerate person IDs and lose status history (GUIDE.md,
+# "Where the data lives"). Kept as constants so tests/test_faculty_finder.R can
+# check the wording.
+database_missing_message <- "The local database file was not found on this computer. Follow the new-computer setup in GUIDE.md (\"Where the data lives\") to restore a verified backup, then relaunch the Faculty Finder. Do not build a new database from the roster."
+database_error_message <- "The local database could not be read. Close any other database viewer or loader session, then relaunch the Faculty Finder. If the problem continues, see Troubleshooting in GUIDE.md; the detailed error is in the R console."
+
 #' Read current Finder data from DuckDB without writing.
 #'
 #' @param database_path Path to the local DuckDB database.
@@ -48,7 +58,7 @@ center_filter_none <- ".none"
 #'   write access.
 read_current_faculty <- function(database_path) {
   if (!file.exists(database_path)) {
-    return(list(status = "database_error", detail = "The local database file is missing."))
+    return(list(status = "database_missing", detail = "The local database file is missing."))
   }
 
   connection <- NULL
@@ -405,8 +415,12 @@ server <- function(input, output, session) {
       return(shiny::div(class = "alert alert-danger", "The local database is not at the expected Version 0 schema. Run the full loader sequence described in GUIDE.md, then relaunch the Faculty Finder."))
     }
 
+    if (identical(state$status, "database_missing")) {
+      return(shiny::div(class = "alert alert-danger", database_missing_message))
+    }
+
     if (identical(state$status, "database_error")) {
-      return(shiny::div(class = "alert alert-danger", "The local database could not be read. Close any other database viewer or loader session, then follow the rebuild steps in GUIDE.md before relaunching the Faculty Finder."))
+      return(shiny::div(class = "alert alert-danger", database_error_message))
     }
 
     if (nrow(state$data) == 0L) {

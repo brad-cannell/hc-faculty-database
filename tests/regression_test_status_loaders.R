@@ -64,16 +64,22 @@ run_regression <- function(project_dir) {
 
   # Blank fields are intentionally retained for a new person. Existing people
   # receive sparse input to verify that unknown values cannot erase known facts.
+  # The last five rows are departures: is_active = FALSE with every appointment
+  # field blank, which must mark them inactive while leaving their legacy
+  # appointment rows untouched. The 'unreviewed' person has no row at all.
   roster <- data.frame(
-    given_name = c("Alison", "Known", "New", "Negative"),
-    family_name = c("Hoyer", "Person", "Unknown", "Person"),
-    unit_code = c("NURS", NA, NA, "COSD"),
-    unit_name = c("Nursing", NA, NA, "COSD"),
-    track = c("Tenured", NA, NA, "Professional Practice"),
-    is_graduate_faculty = c(TRUE, NA, NA, FALSE),
-    center_code = c(NA, "CND", NA, NA),
-    center_name = c(NA, NA, NA, NA),
-    is_primary = c(FALSE, TRUE, FALSE, FALSE)
+    given_name = c("Alison", "Known", "New", "Negative",
+                   "Dennis", "Mary", "Ashley", "Chris", "Nada"),
+    family_name = c("Hoyer", "Person", "Unknown", "Person",
+                    "Cheek", "Twis", "Franklin", "Watts", "Elias-Lambert"),
+    unit_code = c("NURS", NA, NA, "COSD", rep(NA, 5)),
+    unit_name = c("Nursing", NA, NA, "COSD", rep(NA, 5)),
+    track = c("Tenured", NA, NA, "Professional Practice", rep(NA, 5)),
+    is_graduate_faculty = c(TRUE, NA, NA, FALSE, rep(NA, 5)),
+    center_code = c(NA, "CND", NA, NA, rep(NA, 5)),
+    center_name = rep(NA, 9),
+    is_primary = c(FALSE, TRUE, FALSE, FALSE, rep(FALSE, 5)),
+    is_active = c(rep(TRUE, 4), rep(FALSE, 5))
   )
   write_csv(roster, "data/raw/faculty_roster_clean.csv", na = "")
   for (script in c("02_load_people", "03_load_tenure_status", "04_load_grad_faculty_status", "05_load_center_affiliations")) {
@@ -187,6 +193,33 @@ run_regression <- function(project_dir) {
   dbDisconnect(con, shutdown = TRUE)
   message("PASS: an error after an earlier mutation rolls back the whole loader.")
 
+  # Activity status follows the roster's is_active column. A blank keeps the
+  # status already recorded, FALSE records a departure without changing any
+  # appointment row, and rows that disagree about one person are rejected.
+  con <- dbConnect(duckdb("db/faculty.duckdb"))
+  appointments_before <- lapply(names(before)[-1], function(table) dbReadTable(con, table))
+  dbDisconnect(con, shutdown = TRUE)
+  roster$is_active[roster$given_name == "Known"] <- NA
+  roster$is_active[roster$given_name == "Negative"] <- FALSE
+  write_csv(roster, "data/raw/faculty_roster_clean.csv", na = "")
+  source("R/data_02_load_people.R")
+  con <- dbConnect(duckdb("db/faculty.duckdb"))
+  stopifnot(isTRUE(dbGetQuery(con, "SELECT is_active FROM people WHERE person_id = 'known'")$is_active))
+  stopifnot(isFALSE(dbGetQuery(con, "SELECT is_active FROM people WHERE first_name = 'Negative'")$is_active))
+  stopifnot(!"Negative" %in% dbGetQuery(con, "SELECT first_name FROM v_current_faculty")$first_name)
+  stopifnot(is.na(dbGetQuery(con, "SELECT is_active FROM people WHERE person_id = 'unreviewed'")$is_active))
+  stopifnot(identical(lapply(names(before)[-1], function(table) dbReadTable(con, table)), appointments_before))
+  people_saved <- dbReadTable(con, "people")
+  dbDisconnect(con, shutdown = TRUE)
+  disagreeing <- roster[roster$given_name == "New", ]
+  disagreeing$is_active <- FALSE
+  write_csv(rbind(roster, disagreeing), "data/raw/faculty_roster_clean.csv", na = "")
+  stopifnot(inherits(try(source("R/data_02_load_people.R"), silent = TRUE), "try-error"))
+  con <- dbConnect(duckdb("db/faculty.duckdb"))
+  stopifnot(identical(dbReadTable(con, "people"), people_saved))
+  dbDisconnect(con, shutdown = TRUE)
+  message("PASS: blank is_active keeps recorded status, FALSE records a departure, disagreeing rows are rejected.")
+
   # Also exercise a brand-new database, whose CREATE statements already have
   # the new columns and therefore must not require the legacy migration.
   dir.create("fresh")
@@ -200,7 +233,8 @@ run_regression <- function(project_dir) {
     source(paste0("R/data_", script, ".R"))
   }
   con <- dbConnect(duckdb("db/faculty.duckdb"))
-  stopifnot(dbGetQuery(con, "SELECT count(*) n FROM v_current_faculty")$n == nrow(roster))
+  stopifnot(dbGetQuery(con, "SELECT count(*) n FROM v_current_faculty")$n == sum(roster$is_active %in% TRUE))
+  stopifnot(is.na(dbGetQuery(con, "SELECT is_active FROM people WHERE first_name = 'Known'")$is_active))
   dbDisconnect(con, shutdown = TRUE)
   message("PASS: a new database supports the same nullable fields and loaders.")
   invisible(TRUE)
