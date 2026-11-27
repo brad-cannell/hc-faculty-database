@@ -35,10 +35,19 @@ with_roster_db(function(con) {
   # Brad additionally reported Chris Watts died in January and Nada
   # Elias-Lambert left for Samuel Merritt University in December 2025 (per
   # LinkedIn). These reports establish inactivity, not exact effective dates.
-  # Ashlie Seale remains unconfirmed: a LinkedIn listing alone was not accepted
-  # as confirmation of a current faculty appointment in the October 2026 review.
-  departed <- data.frame(first_key = c("dennis", "mary", "ashley", "chris", "nada"),
-                         last_key = c("cheek", "twis", "franklin", "watts", "elias-lambert"))
+  # Eva Leon (Dean's Office) confirmed by email on 2026-10-19 that Ashlie Seale
+  # is no longer with TCU and Miriam Marshall is retired. Brad reported on
+  # 2026-11-26 that Susan Mace Weeks is no longer at TCU. As above, these
+  # reports establish inactivity, not exact appointment end dates.
+  # Shicheng Yang is deliberately absent from this list. Eva confirmed he is
+  # staff, not faculty, so Brad had his records removed from the database on
+  # 2026-11-26 instead of marking a non-faculty person as inactive faculty.
+  departed <- data.frame(
+    first_key = c("dennis", "mary", "ashley", "chris", "nada",
+                  "ashlie", "miriam", "susan mace"),
+    last_key = c("cheek", "twis", "franklin", "watts", "elias-lambert",
+                 "seale", "marshall", "weeks")
+  )
   if (nrow(dplyr::inner_join(people, departed, by = c("first_key", "last_key")))) {
     stop("The roster includes a confirmed departure; review the activity decision.")
   }

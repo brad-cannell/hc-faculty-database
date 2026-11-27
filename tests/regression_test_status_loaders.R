@@ -24,12 +24,15 @@ run_regression <- function(project_dir) {
 
   # Seed the fixed pre-migration schema with historical and current rows. Names
   # exercise approved identity/departure decisions, not fuzzy matching guesses.
+  # The 'unreviewed' person is synthetic on purpose: the test needs someone who
+  # is absent from the roster and has no recorded activity decision. Ashlie
+  # Seale filled that role until Eva Leon confirmed her departure on 2026-10-19.
   con <- dbConnect(duckdb("db/faculty.duckdb"))
   dbExecute(con, read_file(file.path(project_dir, "tests", "fixtures", "legacy_schema.sql")))
   dbExecute(con, "INSERT INTO people VALUES
     ('alison', 'Alison', 'Prahl'), ('dennis', 'Dennis', 'Cheek'),
     ('mary', 'Mary', 'Twis'), ('ashley', 'Ashley', 'Franklin'),
-    ('unreviewed', 'Ashlie', 'Seale'), ('known', 'Known', 'Person'),
+    ('unreviewed', 'Unreviewed', 'Person'), ('known', 'Known', 'Person'),
     ('chris', 'Chris', 'Watts'), ('nada', 'Nada', 'Elias-Lambert')")
   dbExecute(con, "INSERT INTO tenure_status
     SELECT person_id || '-t', person_id, 'NURS', 'Nursing', 'Tenured',

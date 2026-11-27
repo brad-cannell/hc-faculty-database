@@ -63,11 +63,14 @@ rehearse_refresh <- function(project_dir) {
     stopifnot(identical(preserved, baseline[[table]][fields]))
   }
   current <- dbGetQuery(copy, "SELECT * FROM v_current_faculty")
-  stopifnot(length(unique(current$person_id)) == 124L)
-  stopifnot(sum(after$people$is_active %in% FALSE) == 5L)
-  # Brad resolved Chris and Nada as inactive; Ashlie still needs confirmation.
-  stopifnot(identical(paste(after$people$first_name[is.na(after$people$is_active)],
-                           after$people$last_name[is.na(after$people$is_active)]), "Ashlie Seale"))
+  # Expected counts after the 2026-11-26 refresh. Of the 124 faculty current in
+  # October, Miriam Marshall (retired) and Susan Mace Weeks (left TCU) became
+  # inactive and Shicheng Yang (staff, not faculty) was removed from the
+  # database, leaving 121. Ashlie Seale (left TCU) moved from unreviewed to
+  # inactive, so the five earlier departures became eight.
+  stopifnot(length(unique(current$person_id)) == 121L)
+  stopifnot(sum(after$people$is_active %in% FALSE) == 8L)
+  stopifnot(!anyNA(after$people$is_active))
   stopifnot(nrow(after$center_affiliations) == nrow(baseline$center_affiliations))
   alison_before <- baseline$people$person_id[baseline$people$first_name == "Alison" & baseline$people$last_name %in% c("Prahl", "Hoyer")]
   stopifnot(identical(after$people$person_id[after$people$first_name == "Alison" & after$people$last_name == "Hoyer"], alison_before))
