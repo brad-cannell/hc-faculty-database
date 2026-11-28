@@ -1,26 +1,35 @@
 # Handoff: Faculty Finder fails on second machine / multi-machine database access
 
 - Date: 2026-11-12
-- Status: Decided 2026-11-27; setup not started (see [Decision](#decision-2026-11-27))
+- Status: Decided 2026-11-28; setup not started (see [Decision](#decision-2026-11-28))
 - Machine where the problem appeared: `TCUDTFGVWWML` (works fine on Brad's laptop)
 - Nothing in the repo or file system was changed during this session except creating this file.
 
-## Decision (2026-11-27)
+## Decision (2026-11-28)
 
-Brad chose Option 2, so both machines can run loaders. It uses a variant of approach B: the exported database files live in a **private Git data repository** instead of Dropbox. This public `hc_kpis` repository must never hold data; its history was checked on 2026-11-27 and contains no data files.
+Brad chose to keep the roster data only in CSV files in the existing Dropbox data folder, one roster file per semester, with no database file to sync. This replaces the 2026-11-27 choice of a private Git data repository, which would have meant maintaining a second GitHub repository. The public `hc_kpis` repository still must never hold data; its history was checked on 2026-11-27 and contains no data files.
 
-Refresh workflow, run on either machine:
+How it works:
 
-1. Pull the data repository.
-2. Rebuild the local `.duckdb` file from the exported files (`IMPORT DATABASE`). The local file is a disposable copy.
-3. Run the loaders.
-4. Export (`EXPORT DATABASE`), commit, and push.
+1. Each semester file lists that term's faculty appointments in today's roster columns, plus a `person_id` that never changes, so people can be followed across semesters.
+2. The current semester's file is the one Brad edits. At the start of each semester, copy the last file under the new semester's name and make that term's changes. Past semester files are records of what was true and can be corrected with ordinary edits.
+3. The Faculty Finder reads the latest semester file, checks it with the validation rules the loaders use now, and builds its tables in memory each time it starts. Either machine can use it once Dropbox has synced.
+4. KPI work, such as publications by track over time, reads all the semester files.
 
-Never merge two loader runs. If a push is refused because the other machine pushed first, discard the local run and redo it after pulling. A text merge of two runs can succeed and still be wrong, for example by keeping two different `person_id` values for one new hire. A small wrapper script will run these steps and refuse to export when the pull brought in changes the local database was not rebuilt from.
+Why this design:
 
-Why Git over Dropbox: Git refuses a push when the other machine pushed first, which approach B would otherwise need a custom guard for; each refresh becomes a reviewable, reversible commit; and Brad already works in Git. Dropbox exports remain the fallback if TCU policy rules out holding this data on GitHub.
+- Promotion and tenure take effect once a year at the same time, and hires and departures almost always happen at a semester boundary, so a file per semester captures what was true each term.
+- The database never stored when a fact was true. `recorded_on` is the load date, `valid_from` and `valid_to` are always blank, and history starts in October 2026. A read-only check on 2026-11-28 found that the history rows are mostly leftovers from the October schema migration and from blanks being filled in, and that no tenure track has changed.
+- Plain CSV files sync safely through Dropbox, and a conflict shows up as a small, readable conflicted copy. A `.duckdb` file in Dropbox was rejected because DuckDB's lock cannot see the other machine and Dropbox cannot merge two versions of a binary file.
+- Also considered on 2026-11-28: making this repository private and keeping the data in it, and rebuilding the database from dated roster snapshots.
 
-Open before setup: confirm TCU allows the data in a private GitHub repository, and whether it should live in a TCU GitHub organization rather than Brad's personal account. Do the planned repository rename first, so both repositories are named once.
+Open decisions:
+
+- What it means when someone is missing from a semester file. Either being listed means being faculty that term, with a check that lists everyone in the previous file who is missing from the new one, or each file keeps the `is_active` column. This revisits the October 2026 rule that absence from the roster is not evidence of a departure.
+- Semester file names that sort in date order (for example, `2026-3-fall.csv`), and whether summer terms need files.
+- How semesters map to KPI years. This belongs with the KPI definitions, not here.
+
+Earlier semesters can be added later from HR, Provost, or Watermark records if KPI trends from before fall 2026 are needed.
 
 ## Symptom
 
@@ -58,7 +67,7 @@ If both machines run loaders against separate copies, the same new hire gets dif
 
 ## Options considered
 
-The options below were written on 2026-11-12, before the decision above.
+The options below were written on 2026-11-12, before the decision above. The decision replaces all of them, because the database file itself goes away.
 
 How often will loaders run, and from which machine(s)?
 
@@ -84,8 +93,10 @@ Completed in commit `f57e593`: the app now shows a separate message when the dat
 
 ## To resume
 
-1. Confirm the TCU data policy question in [Decision](#decision-2026-11-27).
+1. Settle the open decisions in [Decision](#decision-2026-11-28).
 2. Rename this repository.
-3. Create the private data repository and the wrapper script, then make the first export from the laptop after a fresh backup.
-4. Update `GUIDE.md` and `README.md` for the new refresh workflow and new-computer setup.
-5. Set up `TCUDTFGVWWML` from the data repository, check that its records match the laptop's, and run one refresh from it.
+3. Back up the laptop's working database to Dropbox `Backups/`, then create the current semester's file from it: add a `person_id` column copied from the database, and fill CSV blanks where the database holds a known value.
+4. Change the Faculty Finder to read the latest semester file and build its tables in memory instead of opening `faculty.duckdb`.
+5. Update the tests, `GUIDE.md`, and `README.md` for the semester-file workflow and the new-computer setup, which needs only the Dropbox `data` link.
+6. Set up `TCUDTFGVWWML`, open the Faculty Finder, and check that it shows the same faculty records as the laptop.
+7. Decide what to do with the local database file and the loader scripts, keeping a final database backup in Dropbox `Backups/`.
