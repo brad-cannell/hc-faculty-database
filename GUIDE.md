@@ -20,14 +20,14 @@ The project working files are stored in Dropbox at `/Users/bradcannell/Library/C
 
 The repo's `data/` symlink points to the Dropbox `Data/` folder, so the R loaders keep using `data/raw/faculty_roster_clean.csv`.
 
-The working database lives outside the repo and cloud synchronization at `/Users/bradcannell/Library/Application Support/hc_kpis/db/faculty.duckdb`. The repo's `db/` symlink points to that containing directory. The database retains person identifiers and status history that the current roster alone cannot reconstruct. Preserve it rather than deleting it to refresh the roster.
+The working database lives outside the repo and cloud synchronization at `/Users/bradcannell/Library/Application Support/hc-faculty-database/db/faculty.duckdb`. The repo's `db/` symlink points to that containing directory. The database retains person identifiers and status history that the current roster alone cannot reconstruct. Preserve it rather than deleting it to refresh the roster.
 
-On a new computer, make the Dropbox files available locally and restore a verified database backup to `~/Library/Application Support/hc_kpis/db/faculty.duckdb`. Then create the links from the project root, adjusting the Dropbox location if needed:
+On a new computer, make the Dropbox files available locally and restore a verified database backup to `~/Library/Application Support/hc-faculty-database/db/faculty.duckdb`. Then create the links from the project root, adjusting the Dropbox location if needed:
 
 ``` sh
 # Link existing external storage without replacing any existing project paths.
 ln -s "$HOME/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database/Data" data
-ln -s "$HOME/Library/Application Support/hc_kpis/db" db
+ln -s "$HOME/Library/Application Support/hc-faculty-database/db" db
 ```
 
 Both links are intentionally local and excluded by the shared `.gitignore`. Keep source data, database files, private notebook outputs, and reports out of Git. Back up the closed working database into the Dropbox `Backups/` folder before migrations; the active database is not automatically synchronized by Dropbox.

@@ -125,9 +125,9 @@ erDiagram
 
 ## 🚀 Getting Started
 
-1.  **Open the R Project**
+1.  **Open the project**
 
-    - Double-click `KPIs.Rproj` or open this folder in RStudio.
+    - Open this folder in Positron.
 
 2.  **Create the database and tables**
 
@@ -252,8 +252,8 @@ Use this checklist when setting up the project on a different machine.
 2.  Clone the repository and open the project:
 
     - `git clone <your-repo-url>`
-    - `cd hc_kpis`
-    - Open `KPIs.Rproj`
+    - `cd hc-faculty-database`
+    - Open the folder in Positron
 
 3.  Install required R packages:
 
@@ -293,7 +293,7 @@ Use this checklist when setting up the project on a different machine.
 
 - Run scripts in numeric order (`data_01_...`, `data_02_...`, etc.).
 - Private working files live in Dropbox at `~/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database`. The ignored `data/` symlink points to its `Data/` folder.
-- The ignored `db/` symlink points to `~/Library/Application Support/hc_kpis/db`, outside the repo and cloud synchronization. The existing `faculty.duckdb` file is preserved there. See [GUIDE.md](GUIDE.md#where-the-data-lives) for the folder layout, local setup, and backup locations.
+- The ignored `db/` symlink points to `~/Library/Application Support/hc-faculty-database/db`, outside the repo and cloud synchronization. The existing `faculty.duckdb` file is preserved there. See [GUIDE.md](GUIDE.md#where-the-data-lives) for the folder layout, local setup, and backup locations.
 - SQL files define structure; R scripts manage data loading.
 - Preserve the working database during refreshes. Rebuilding from the roster alone does not recover existing person identifiers or status history; restore a verified database backup when recovery is needed.
 - `valid_from` is set to the date the loader script is run (`Sys.Date()`). There is no `valid_from` column in the source CSV.

@@ -7,7 +7,7 @@
 
 ## Decision (2026-11-28)
 
-Brad chose to keep the roster data only in CSV files in the existing Dropbox data folder, one roster file per semester, with no database file to sync. This replaces the 2026-11-27 choice of a private Git data repository, which would have meant maintaining a second GitHub repository. The public `hc_kpis` repository still must never hold data; its history was checked on 2026-11-27 and contains no data files.
+Brad chose to keep the roster data only in CSV files in the existing Dropbox data folder, one roster file per semester, with no database file to sync. This replaces the 2026-11-27 choice of a private Git data repository, which would have meant maintaining a second GitHub repository. The public `hc-faculty-database` repository (named `hc_kpis` until 2026-11-28) still must never hold data; its history was checked on 2026-11-27 and contains no data files.
 
 How it works:
 
@@ -45,8 +45,8 @@ This machine was never set up for the project's local (non-Git) pieces. Git sync
 
 | Expected (per GUIDE.md "Where the data lives") | State on `TCUDTFGVWWML` |
 | --- | --- |
-| `db` symlink in repo → `~/Library/Application Support/hc_kpis/db` | Missing |
-| `~/Library/Application Support/hc_kpis/db/faculty.duckdb` | Missing (folder never created here) |
+| `db` symlink in repo → `~/Library/Application Support/hc-faculty-database/db` | Missing |
+| `~/Library/Application Support/hc-faculty-database/db/faculty.duckdb` | Missing (folder never created here) |
 | `data` symlink in repo → `~/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database/Data` | Missing (Dropbox target exists and is fine) |
 
 The working database lives only on the laptop, intentionally outside Dropbox. Both symlinks are git-ignored (`/db`, `/data` in `.gitignore`), so a fresh pull never includes them.
@@ -74,7 +74,7 @@ How often will loaders run, and from which machine(s)?
 ### Option 1 — Single writer (laptop), read-only snapshot here (recommended if refreshes are infrequent)
 
 1. On the laptop: close R and any DB viewer, copy `faculty.duckdb` to Dropbox `Backups/` (existing backup practice).
-2. On `TCUDTFGVWWML`: copy that snapshot into `~/Library/Application Support/hc_kpis/db/` (refuse to overwrite), create the `db` and `data` symlinks per GUIDE.md, verify read-only (row counts, hash).
+2. On `TCUDTFGVWWML`: copy that snapshot into `~/Library/Application Support/hc-faculty-database/db/` (refuse to overwrite), create the `db` and `data` symlinks per GUIDE.md, verify read-only (row counts, hash).
 3. Re-copy after each laptop roster refresh. Never run loaders on `TCUDTFGVWWML`.
 
 Variant: use the Finder only on the laptop (zero setup). Or restore the 2026-09-30 backup here if it is confirmed current.
