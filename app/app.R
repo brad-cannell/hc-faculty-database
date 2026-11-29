@@ -1,7 +1,11 @@
 # Harris College Faculty Finder -------------------------------------------------
 #
-# Version 0 is intentionally a local, read-only interface. The roster CSV and
-# loader scripts remain the only approved route for changing faculty data.
+# Version 0 is intentionally a local, read-only interface. Editing the current
+# semester roster file in Dropbox remains the only approved route for changing
+# faculty data. Since 2026-11-28 the app reads the latest semester file and
+# builds its tables in memory each time it starts, so there is no database
+# file to set up, lock, or sync (task note "Rebuild the HC Faculty Database
+# Infrastructure").
 
 #' Locate the repository root for the local Finder.
 #'
@@ -19,87 +23,51 @@ find_project_root <- function() {
   candidate_paths[[1L]]
 }
 
-# Keep the expected schema in one place so the app can distinguish a database
-# that is readable but out of date from an ordinary connection failure.
-required_faculty_columns <- c(
-  "person_id",
-  "first_name",
-  "last_name",
-  "unit_code",
-  "unit_name",
-  "track",
-  "is_graduate_faculty",
-  "center_code",
-  "center_name"
-)
-
 # Sentinel values for the non-center choices in the Center or institute
 # dropdown. The leading dot keeps them from colliding with a real center code.
 center_filter_all <- ".all"
 center_filter_any <- ".any"
 center_filter_none <- ".none"
 
-# On-screen messages for the two database failures. They are separate because
-# the fixes differ: a missing file means this computer was never set up (the
-# database lives outside Git and Dropbox), while an unreadable file is usually
-# locked by another session. Neither message suggests rebuilding from the
-# roster, which would regenerate person IDs and lose status history (GUIDE.md,
-# "Where the data lives"). Kept as constants so tests/test_faculty_finder.R can
-# check the wording.
-database_missing_message <- "The local database file was not found on this computer. Follow the new-computer setup in GUIDE.md (\"Where the data lives\") to restore a verified backup, then relaunch the Faculty Finder. Do not build a new database from the roster."
-database_error_message <- "The local database could not be read. Close any other database viewer or loader session, then relaunch the Faculty Finder. If the problem continues, see Troubleshooting in GUIDE.md; the detailed error is in the R console."
+# On-screen messages for the two roster failures. They are separate because
+# the fixes differ: no semester file usually means this computer is not set up
+# yet or Dropbox has not finished syncing, while an invalid file needs an edit.
+# Kept as constants so tests/test_faculty_finder.R can check the wording.
+roster_missing_message <- "No semester roster file was found in data/roster on this computer. Check that Dropbox has finished syncing and that the project's data link exists (GUIDE.md, \"Set up a new computer\"), then relaunch the Faculty Finder."
+roster_invalid_message <- "The latest semester roster file has a problem, so no faculty are shown. Fix the file in Dropbox using the roster rules in GUIDE.md, then relaunch the Faculty Finder:"
 
-#' Read current Finder data from DuckDB without writing.
+#' Read current Finder data from the latest semester roster file.
 #'
-#' @param database_path Path to the local DuckDB database.
-#' @return A list with a status and, on success, current-faculty data.
-#' @details The connection exists only for the initial query, avoiding a
-#'   conflict with the controlled roster-refresh workflow that needs exclusive
-#'   write access.
-read_current_faculty <- function(database_path) {
-  if (!file.exists(database_path)) {
-    return(list(status = "database_missing", detail = "The local database file is missing."))
+#' @param roster_dir Folder holding the semester files (`data/roster`).
+#' @return A list with a status and, on success, current-faculty data and the
+#'   file name it came from. On an invalid file, `detail` lists every problem.
+#' @details Reading and validation live in R/semester_roster.R, shared with
+#'   R/check_semester_roster.R, so the Finder and the check apply one set of
+#'   rules. The file is only read; nothing is written.
+read_current_faculty <- function(roster_dir) {
+  semester_files <- tryCatch(list_semester_files(roster_dir), error = function(error) error)
+
+  if (inherits(semester_files, "error")) {
+    return(list(status = "roster_invalid", detail = conditionMessage(semester_files)))
   }
 
-  connection <- NULL
+  if (nrow(semester_files) == 0L) {
+    return(list(status = "roster_missing", detail = paste("No semester roster files in", roster_dir)))
+  }
+
+  latest <- semester_files[nrow(semester_files), ]
 
   tryCatch(
-    {
-      connection <- DBI::dbConnect(duckdb::duckdb(database_path), read_only = TRUE)
-
-      current_faculty <- DBI::dbGetQuery(
-        connection,
-        "SELECT person_id, first_name, last_name, unit_code, unit_name, track, is_graduate_faculty, center_code, center_name FROM v_current_faculty"
-      )
-
-      if (!all(required_faculty_columns %in% names(current_faculty))) {
-        return(list(status = "schema_error"))
-      }
-
-      list(status = "ready", data = current_faculty)
-    },
-    error = function(error) {
-      error_detail <- conditionMessage(error)
-      # A missing view raises a Catalog Error; a view missing an expected
-      # column raises a Binder Error because the query names each column.
-      # Both mean the database predates the Version 0 schema.
-      schema_mismatch <- grepl("v_current_faculty|does not exist|catalog error|binder error", error_detail, ignore.case = TRUE)
-
-      if (schema_mismatch) {
-        return(list(status = "schema_error"))
-      }
-
-      list(status = "database_error", detail = error_detail)
-    },
-    finally = {
-      if (!is.null(connection)) {
-        try(DBI::dbDisconnect(connection, shutdown = TRUE), silent = TRUE)
-      }
-    }
+    list(
+      status = "ready",
+      data = build_current_faculty(read_semester_roster(latest$path)),
+      source_file = latest$file
+    ),
+    error = function(error) list(status = "roster_invalid", detail = conditionMessage(error))
   )
 }
 
-#' Format a visible unit label without exposing database identifiers.
+#' Format a visible unit label without exposing person identifiers.
 #'
 #' @param unit_name Current unit name.
 #' @param unit_code Current unit code.
@@ -142,7 +110,7 @@ order_center_codes <- function(center_codes) {
 #' @param current_faculty Appointment-level current-faculty data.
 #' @return A named character vector: labels are shown, values are filtered on.
 #' @details Choices come from the current `center_code` values, so a center
-#'   added through the loaders appears without an app change (UI_SPEC.md).
+#'   added to the semester roster appears without an app change (UI_SPEC.md).
 center_choices <- function(current_faculty) {
   center_codes <- order_center_codes(current_faculty$center_code)
 
@@ -171,7 +139,7 @@ center_choices <- function(current_faculty) {
 #' @param current_faculty Appointment-level current-faculty data.
 #' @return A person-level data frame with display and filter fields.
 #' @details Valid joint appointments and center affiliations can create several
-#'   joined view rows, so aggregation prevents those data from looking like
+#'   joined rows, so aggregation prevents those data from looking like
 #'   duplicate people.
 summarize_people <- function(current_faculty) {
   person_ids <- unique(current_faculty$person_id)
@@ -181,7 +149,7 @@ summarize_people <- function(current_faculty) {
     first_name <- person_data$first_name[[1L]]
     last_name <- person_data$last_name[[1L]]
 
-    # Center affiliations multiply the joined view rows, so reduce to distinct
+    # Center affiliations multiply the joined rows, so reduce to distinct
     # unit-and-track pairs before display. Unit and Track are shown in separate
     # columns, one pair per line, so both vectors keep the same order.
     appointments <- unique(data.frame(
@@ -295,7 +263,10 @@ filter_people <- function(current_faculty, name_query, selected_units, selected_
 }
 
 project_root <- find_project_root()
-database_path <- file.path(project_root, "db", "faculty.duckdb")
+# The shared reader defines list_semester_files(), read_semester_roster(), and
+# build_current_faculty(), which read_current_faculty() calls.
+source(file.path(project_root, "R", "semester_roster.R"), local = FALSE)
+roster_dir <- file.path(project_root, "data", "roster")
 
 ui <- shiny::fluidPage(
   shiny::tags$head(
@@ -318,7 +289,7 @@ ui <- shiny::fluidPage(
     shiny::column(
       width = 4,
       shiny::radioButtons("graduate_filter", "Graduate faculty", choices = c("All", "Yes", "No", "Not recorded"), selected = "All", inline = TRUE),
-      # Center choices are filled in from the database once it loads.
+      # Center choices are filled in from the roster once it loads.
       shiny::selectInput("center_filter", "Center or institute", choices = c("All" = center_filter_all), selected = center_filter_all),
       shiny::actionButton("clear_filters", "Clear filters", class = "btn-default")
     )
@@ -330,15 +301,16 @@ ui <- shiny::fluidPage(
 
 server <- function(input, output, session) {
   # Load once after the initial page is available so the user has a clear
-  # loading message rather than a blank screen while DuckDB is queried.
+  # loading message rather than a blank screen while the roster is read.
   data_state <- shiny::reactiveVal(list(status = "loading"))
 
   session$onFlushed(function() {
-    loaded_data <- read_current_faculty(database_path)
+    loaded_data <- read_current_faculty(roster_dir)
 
-    if (!identical(loaded_data$status, "ready")) {
-      failure_detail <- if (is.null(loaded_data$detail)) loaded_data$status else loaded_data$detail
-      message("Faculty Finder database read failed: ", failure_detail)
+    if (identical(loaded_data$status, "ready")) {
+      message("Faculty Finder read ", loaded_data$source_file)
+    } else {
+      message("Faculty Finder roster read failed: ", loaded_data$detail)
     }
 
     data_state(loaded_data)
@@ -411,20 +383,14 @@ server <- function(input, output, session) {
       return(shiny::div(class = "alert alert-info", "Loading current faculty…"))
     }
 
-    if (identical(state$status, "schema_error")) {
-      return(shiny::div(class = "alert alert-danger", "The local database is not at the expected Version 0 schema. Run the full loader sequence described in GUIDE.md, then relaunch the Faculty Finder."))
+    if (identical(state$status, "roster_missing")) {
+      return(shiny::div(class = "alert alert-danger", roster_missing_message))
     }
 
-    if (identical(state$status, "database_missing")) {
-      return(shiny::div(class = "alert alert-danger", database_missing_message))
-    }
-
-    if (identical(state$status, "database_error")) {
-      return(shiny::div(class = "alert alert-danger", database_error_message))
-    }
-
-    if (nrow(state$data) == 0L) {
-      return(shiny::div(class = "alert alert-warning", "The current roster returned no rows. Verify the Dropbox roster, rerun the loader sequence, and then relaunch the Faculty Finder."))
+    # The validation detail is shown on screen because it names the problem
+    # and line numbers, which is what's needed to fix the file.
+    if (identical(state$status, "roster_invalid")) {
+      return(shiny::div(class = "alert alert-danger", roster_invalid_message, shiny::tags$br(), state$detail))
     }
 
     if (nrow(filtered_people()) == 0L) {

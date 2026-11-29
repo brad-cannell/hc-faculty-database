@@ -1,16 +1,19 @@
 # =============================================================================
 # tests/test_faculty_finder.R
-# Verifies the Faculty Finder's filter and display logic against UI_SPEC.md.
-# The app's R functions are compared with independently written DuckDB SQL,
-# first on the working database (opened read-only) and then on a disposable
-# copy that adds synthetic people for cases the real roster does not contain:
-# a joint appointment, extra centers (one without a name), and a person with no
-# appointment, graduate-faculty, or center records. It also checks the app's
-# missing-database, out-of-date-schema, and locked-database messages. The test
-# never writes to the working database or the Dropbox roster.
+# Verifies the Faculty Finder's filter and display logic against UI_SPEC.md,
+# and the semester roster rules in R/semester_roster.R.
+#
+# The app's R functions are compared with independently written DuckDB SQL run
+# over the same semester file loaded into an in-memory database: first the
+# real latest file in data/roster (only read), then a disposable copy that adds
+# synthetic people for cases the real roster does not contain: a joint
+# appointment, extra centers (one without a name), and a person with no
+# appointment, graduate-faculty, or center values. It also checks the roster
+# rules (validation, latest-file choice, semester comparison) and the app's
+# missing-roster and invalid-roster states. It never writes to Dropbox.
 # =============================================================================
 
-required_packages <- c("DBI", "duckdb", "shiny")
+required_packages <- c("DBI", "duckdb", "shiny", "dplyr", "readr", "tibble", "uuid")
 missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
 
 if (length(missing_packages) > 0) {
@@ -18,7 +21,7 @@ if (length(missing_packages) > 0) {
 }
 
 # Locate the project from the test file rather than relying on the caller's
-# working directory, matching tests/regression_test_status_loaders.R.
+# working directory.
 file_argument <- grep("^--file=", commandArgs(trailingOnly = FALSE), value = TRUE)
 test_file <- if (length(file_argument) == 1L) {
   sub("^--file=", "", file_argument)
@@ -29,29 +32,59 @@ test_file <- normalizePath(test_file, mustWork = TRUE)
 project_dir <- normalizePath(file.path(dirname(test_file), ".."), mustWork = TRUE)
 setwd(project_dir)
 
-# An explicit override lets the same UI checks exercise a migrated disposable
-# database before the working database is refreshed.
-test_db <- Sys.getenv("HC_KPIS_TEST_DB", file.path(project_dir, "db", "faculty.duckdb"))
-if (!file.exists(test_db)) {
-  stop("Working database not found at db/faculty.duckdb. Run the five loader scripts first.")
-}
+# An explicit override lets the same checks run against another roster folder.
+test_roster_dir <- Sys.getenv("HC_TEST_ROSTER_DIR", file.path(project_dir, "data", "roster"))
 
 # Load the app's function definitions without starting Shiny: evaluate every
 # top-level expression in app/app.R except the final shinyApp() call. This also
-# defines database_path, which points at the working database.
+# sources R/semester_roster.R.
 app_expressions <- parse("app/app.R")
 for (expression in app_expressions[-length(app_expressions)]) eval(expression, globalenv())
-database_path <- test_db
 
-# The synthetic database lives in R's session temporary folder, which R removes
-# when the session ends.
-scratch <- tempfile("hc-kpis-faculty-finder-")
+real_files <- list_semester_files(test_roster_dir)
+if (nrow(real_files) == 0L) {
+  stop("No semester roster file in ", test_roster_dir, ". Check the data link and Dropbox sync.")
+}
+real_latest <- real_files$path[nrow(real_files)]
+
+# Disposable files live in R's session temporary folder, which R removes when
+# the session ends.
+scratch <- tempfile("hc-faculty-finder-")
 dir.create(scratch)
 
 failures <- character()
 check <- function(ok, label) {
   if (!isTRUE(ok)) failures <<- c(failures, label)
   invisible(ok)
+}
+
+# Write a roster tibble as a semester file, with blanks as empty cells.
+write_roster <- function(roster, dir, file) {
+  dir.create(dir, recursive = TRUE, showWarnings = FALSE)
+  readr::write_csv(roster, file.path(dir, file), na = "")
+  invisible(file.path(dir, file))
+}
+read_text_roster <- function(path) {
+  readr::read_csv(path, col_types = readr::cols(.default = "c"), na = "", show_col_types = FALSE)
+}
+
+# Independent SQL version of the current-faculty table. It is written from
+# the rules in R/semester_roster.R's documentation, not from its code: one row
+# per person x appointment x center, and a center on any row is person-level.
+load_sql_roster <- function(csv_path) {
+  con <- DBI::dbConnect(duckdb::duckdb())
+  DBI::dbExecute(con, sprintf("CREATE TABLE r AS SELECT * FROM read_csv(%s, all_varchar = true, header = true)",
+                              paste0("'", gsub("'", "''", csv_path), "'")))
+  DBI::dbExecute(con, "CREATE VIEW people AS
+    SELECT DISTINCT person_id, given_name AS first_name, family_name AS last_name FROM r")
+  DBI::dbExecute(con, "CREATE VIEW v_current_faculty AS
+    SELECT p.person_id, p.first_name, p.last_name, t.unit_code, t.unit_name, t.track,
+           g.is_graduate_faculty, c.center_code, c.center_name
+    FROM people p
+    LEFT JOIN (SELECT DISTINCT person_id, unit_code, unit_name, track FROM r) t USING (person_id)
+    LEFT JOIN (SELECT DISTINCT person_id, CAST(upper(is_graduate_faculty) AS BOOLEAN) AS is_graduate_faculty FROM r) g USING (person_id)
+    LEFT JOIN (SELECT DISTINCT person_id, center_code, center_name FROM r WHERE center_code IS NOT NULL) c USING (person_id)")
+  con
 }
 
 # SQL for the displayed unit label; mirrors the rule in UI_SPEC.md, written
@@ -99,13 +132,26 @@ app_people <- function(data, q, units, tracks, grad, center) {
   sort(filter_people(data, q, units, tracks, grad, center)$person_id)
 }
 
-# Run the full comparison suite against one database file.
-verify_database <- function(db_file, label) {
-  state <- read_current_faculty(db_file)
+# Run the full comparison suite against the latest file in one roster folder.
+verify_roster <- function(roster_dir, label) {
+  state <- read_current_faculty(roster_dir)
   check(identical(state$status, "ready"), paste(label, "loads"))
+  if (!identical(state$status, "ready")) {
+    cat(label, "did not load:", state$detail, "\n")
+    return(NULL)
+  }
   data <- state$data
-  con <- DBI::dbConnect(duckdb::duckdb(db_file), read_only = TRUE)
+  files <- list_semester_files(roster_dir)
+  con <- load_sql_roster(files$path[nrow(files)])
   on.exit(DBI::dbDisconnect(con, shutdown = TRUE))
+
+  # The app's appointment-level table versus the SQL view, row for row.
+  sql_rows <- DBI::dbGetQuery(con, "SELECT * FROM v_current_faculty")
+  key <- function(x) {
+    columns <- lapply(x[names(sql_rows)], function(v) ifelse(is.na(v), "<NA>", as.character(v)))
+    sort(do.call(paste, c(unname(columns), sep = "|")))
+  }
+  check(identical(key(data), key(sql_rows)), paste(label, "current-faculty rows"))
 
   # Filter choices built by the app versus SQL.
   sql_units <- sort(DBI::dbGetQuery(con, paste("SELECT DISTINCT", unit_label_sql, "AS u FROM v_current_faculty"))$u)
@@ -187,38 +233,29 @@ verify_database <- function(db_file, label) {
   data
 }
 
-live_data <- verify_database(database_path, "live")
+live_data <- verify_roster(test_roster_dir, "live")
 
-# Synthetic copy: never touches the working database. The joint appointment
-# reuses the real NURS and SOWO unit names so its labels match the unit
-# choices built from real data.
-synthetic_db <- file.path(scratch, "db", "faculty.duckdb")
-dir.create(dirname(synthetic_db), recursive = TRUE, showWarnings = FALSE)
-invisible(file.copy(database_path, synthetic_db, overwrite = TRUE))
-con <- DBI::dbConnect(duckdb::duckdb(synthetic_db))
-units <- DBI::dbGetQuery(con, "SELECT unit_code, any_value(unit_name) unit_name FROM tenure_status WHERE unit_code IN ('NURS', 'SOWO') GROUP BY unit_code ORDER BY unit_code")
-if (nrow(units) != 2L) {
-  DBI::dbDisconnect(con, shutdown = TRUE)
-  stop("The synthetic checks need NURS and SOWO rows in tenure_status.")
-}
-invisible(DBI::dbExecute(con, "INSERT INTO people (person_id, first_name, last_name) VALUES ('syn-1', 'Zed', 'Aajoint'), ('syn-2', 'Amy', 'Aacenter'), ('syn-3', 'Nora', 'Aanorecords')"))
-if ("is_active" %in% DBI::dbListFields(con, "people")) {
-  invisible(DBI::dbExecute(con, "UPDATE people SET is_active = TRUE WHERE person_id IN ('syn-1','syn-2','syn-3')"))
-}
-invisible(DBI::dbExecute(con, sprintf("INSERT INTO tenure_status (tenure_id, person_id, unit_code, unit_name, track, valid_from) VALUES
-  ('syn-t1', 'syn-1', 'SOWO', %s, 'Professional Practice', DATE '2020-01-01'),
-  ('syn-t2', 'syn-1', 'NURS', %s, 'Tenured', DATE '2020-01-01'),
-  ('syn-t3', 'syn-2', 'NURS', %s, 'Tenure-Track', DATE '2020-01-01')",
-  sql_quote(units$unit_name[units$unit_code == "SOWO"]), sql_quote(units$unit_name[units$unit_code == "NURS"]), sql_quote(units$unit_name[units$unit_code == "NURS"]))))
-invisible(DBI::dbExecute(con, "INSERT INTO graduate_faculty_status (grad_id, person_id, is_graduate_faculty, valid_from) VALUES
-  ('syn-g1', 'syn-1', TRUE, DATE '2020-01-01'), ('syn-g2', 'syn-2', FALSE, DATE '2020-01-01')"))
-invisible(DBI::dbExecute(con, "INSERT INTO center_affiliations (affiliation_id, person_id, center_code, center_name, valid_from) VALUES
-  ('syn-c1', 'syn-1', 'ZZI', 'Zeta Test Institute', DATE '2020-01-01'),
-  ('syn-c2', 'syn-1', 'CND', 'Center for Neurodegenerative Disease', DATE '2020-01-01'),
-  ('syn-c3', 'syn-2', 'ABC', NULL, DATE '2020-01-01')"))
-DBI::dbDisconnect(con, shutdown = TRUE)
+# --- Synthetic roster ---------------------------------------------------------
+# A copy of the real latest file plus three synthetic people. The joint
+# appointment reuses the real NURS and SOWO unit names so its labels match the
+# unit choices built from real data.
+real_roster <- read_text_roster(real_latest)
+units <- dplyr::distinct(dplyr::filter(real_roster, unit_code %in% c("NURS", "SOWO")), unit_code, unit_name)
+units <- units[!duplicated(units$unit_code), ]
+units <- units[order(units$unit_code), ]
+if (nrow(units) != 2L) stop("The synthetic checks need NURS and SOWO rows in the real roster.")
+unit_name_for <- function(code) units$unit_name[units$unit_code == code]
 
-syn_data <- verify_database(synthetic_db, "synthetic")
+synthetic_rows <- tibble::tribble(
+  ~person_id, ~full_name, ~given_name, ~family_name, ~track, ~is_graduate_faculty, ~unit_code, ~unit_name, ~center_code, ~center_name, ~is_primary,
+  "syn-1", "Zed Aajoint", "Zed", "Aajoint", "Professional Practice", "TRUE", "SOWO", unit_name_for("SOWO"), "ZZI", "Zeta Test Institute", "FALSE",
+  "syn-1", "Zed Aajoint", "Zed", "Aajoint", "Tenured", "TRUE", "NURS", unit_name_for("NURS"), "CND", "Center for Neurodegenerative Disease", "FALSE",
+  "syn-2", "Amy Aacenter", "Amy", "Aacenter", "Tenure-Track", "FALSE", "NURS", unit_name_for("NURS"), "ABC", NA, "FALSE",
+  "syn-3", "Nora Aanorecords", "Nora", "Aanorecords", NA, NA, NA, NA, NA, NA, NA
+)
+synthetic_dir <- file.path(scratch, "synthetic")
+write_roster(dplyr::bind_rows(real_roster, synthetic_rows), synthetic_dir, basename(real_latest))
+syn_data <- verify_roster(synthetic_dir, "synthetic")
 
 # Specific expectations the generic comparison cannot express.
 syn_people <- filter_people(syn_data, "", character(), character(), "All", ".all")
@@ -230,34 +267,72 @@ check(identical(joint$centers, "CND; ZZI"), "joint person centers CND first")
 check(identical(syn_people$centers[syn_people$person_id == "syn-2"], "ABC"), "unnamed center shown by code")
 none_row <- syn_people[syn_people$person_id == "syn-3", ]
 check(identical(c(none_row$units, none_row$tracks, none_row$graduate_status, none_row$centers), c("Not recorded", "Not recorded", "Not recorded", "None")), "person with no records")
-nurs <- sprintf("%s (%s)", units$unit_name[units$unit_code == "NURS"], "NURS")
+nurs <- sprintf("%s (%s)", unit_name_for("NURS"), "NURS")
 check(!"syn-1" %in% filter_people(syn_data, "", nurs, "Professional Practice", "All", ".all")$person_id, "same-appointment rule excludes NURS x Professional Practice")
 check("syn-1" %in% filter_people(syn_data, "", nurs, "Tenured", "All", "ZZI")$person_id, "NURS x Tenured x ZZI finds joint person")
 check(identical(unname(names(center_choices(syn_data)))[4:6], c("Center for Neurodegenerative Disease (CND)", "ABC", "Zeta Test Institute (ZZI)")), "synthetic dropdown order")
 
-# Error states. The schema check drops center_name from the view, which the
-# revised app needs for the Center or institute dropdown labels.
-# A missing file and an unreadable file get different statuses and messages,
-# and neither message may send the user to rebuild from the roster.
-check(identical(read_current_faculty(file.path(scratch, "missing.duckdb"))$status, "database_missing"), "missing database")
-check(!identical(database_missing_message, database_error_message), "missing and unreadable messages differ")
-check(!any(grepl("rebuild", c(database_missing_message, database_error_message), ignore.case = TRUE)), "no message advises a rebuild")
-schema_db <- file.path(scratch, "schema.duckdb")
-invisible(file.copy(synthetic_db, schema_db, overwrite = TRUE))
-con <- DBI::dbConnect(duckdb::duckdb(schema_db))
-invisible(DBI::dbExecute(con, "CREATE OR REPLACE VIEW v_current_faculty AS SELECT p.person_id, p.first_name, p.last_name, t.unit_code, t.unit_name, t.track, g.is_graduate_faculty, c.center_code
-  FROM people p LEFT JOIN v_current_tenure t USING (person_id) LEFT JOIN v_current_grad_faculty g USING (person_id) LEFT JOIN v_current_center_affiliations c USING (person_id)"))
-DBI::dbDisconnect(con, shutdown = TRUE)
-check(identical(read_current_faculty(schema_db)$status, "schema_error"), "view without center_name is a schema error")
+# --- Roster validation --------------------------------------------------------
+# Each case breaks one rule in a copy of the synthetic roster and expects
+# read_semester_roster() to name it.
+base_roster <- dplyr::bind_rows(real_roster, synthetic_rows)
+expect_invalid <- function(roster, pattern, label) {
+  path <- write_roster(roster, file.path(scratch, "invalid"), "2026-3-fall.csv")
+  result <- tryCatch({ read_semester_roster(path); "no error" }, error = conditionMessage)
+  check(grepl(pattern, result, fixed = TRUE), paste("validation:", label, "->", result))
+}
+expect_invalid(dplyr::mutate(base_roster, track = dplyr::if_else(person_id == "syn-2", "Tenure Track", track)), "track must be", "unknown track")
+expect_invalid(dplyr::mutate(base_roster, person_id = dplyr::if_else(person_id == "syn-3", NA, person_id)), "person_id is blank", "blank person_id")
+expect_invalid(dplyr::mutate(base_roster, is_active = "TRUE"), "remove is_active", "leftover is_active column")
+expect_invalid(dplyr::select(base_roster, -unit_name), "missing columns: unit_name", "missing column")
+expect_invalid(dplyr::mutate(base_roster, is_graduate_faculty = dplyr::if_else(person_id == "syn-1" & unit_code == "SOWO", "FALSE", is_graduate_faculty)), "disagree on is_graduate_faculty", "joint rows disagree")
+expect_invalid(dplyr::mutate(base_roster, unit_code = dplyr::if_else(person_id == "syn-1", "NURS", unit_code)), "two rows for the same unit_code", "duplicate unit")
+expect_invalid(dplyr::mutate(base_roster, given_name = dplyr::if_else(person_id == "syn-1" & unit_code == "SOWO", "Zack", given_name)), "same person_id has more than one name", "ID with two names")
+expect_invalid(dplyr::mutate(base_roster, person_id = dplyr::if_else(person_id == "syn-1" & unit_code == "SOWO", "syn-9", person_id)), "same name has more than one person_id", "name with two IDs")
+expect_invalid(dplyr::mutate(base_roster, is_primary = dplyr::if_else(person_id == "syn-2", NA, is_primary)), "needs is_primary", "center without is_primary")
+expect_invalid(dplyr::mutate(base_roster, is_graduate_faculty = dplyr::if_else(person_id == "syn-2", "yes", is_graduate_faculty)), "must be TRUE, FALSE, or blank", "bad boolean")
+expect_invalid(base_roster[0, ], "no rows", "empty file")
 
-# Locked database: hold a writer in this process and read from a child
-# process, because DuckDB allows only one process to hold the write lock.
-con <- DBI::dbConnect(duckdb::duckdb(synthetic_db))
-child <- system2(file.path(R.home("bin"), "Rscript"), c("-e", shQuote(sprintf(
-  "e <- parse('app/app.R'); for (x in e[-length(e)]) eval(x); cat(read_current_faculty('%s')$status)", synthetic_db))),
-  stdout = TRUE, stderr = FALSE, env = "RENV_CONFIG_AUTOLOADER_ENABLED=FALSE")
-DBI::dbDisconnect(con, shutdown = TRUE)
-check(identical(tail(child, 1), "database_error"), "locked database")
+# --- Latest-file choice and app states ---------------------------------------
+# The Finder must read the latest semester by name, ignore other CSV files
+# such as Dropbox conflicted copies, and refuse a name whose term number and
+# term disagree.
+order_dir <- file.path(scratch, "order")
+write_roster(base_roster, order_dir, "2026-3-fall.csv")
+write_roster(dplyr::filter(base_roster, person_id != "syn-3"), order_dir, "2027-1-spring.csv")
+write_roster(base_roster[0, ], order_dir, "2027-1-spring (Brad's conflicted copy).csv")
+order_state <- read_current_faculty(order_dir)
+check(identical(order_state$source_file, "2027-1-spring.csv"), "latest semester file is read")
+check(!"syn-3" %in% order_state$data$person_id, "latest file contents are used")
+check(identical(unrecognized_roster_files(order_dir), "2027-1-spring (Brad's conflicted copy).csv"), "conflicted copy is reported, not read")
+
+mismatch_dir <- file.path(scratch, "mismatch")
+write_roster(base_roster, mismatch_dir, "2026-1-fall.csv")
+check(identical(read_current_faculty(mismatch_dir)$status, "roster_invalid"), "mismatched term number is invalid")
+
+check(identical(read_current_faculty(file.path(scratch, "no-such-folder"))$status, "roster_missing"), "missing roster folder")
+dir.create(file.path(scratch, "empty"))
+check(identical(read_current_faculty(file.path(scratch, "empty"))$status, "roster_missing"), "folder without semester files")
+invalid_state <- read_current_faculty(file.path(scratch, "invalid"))
+check(identical(invalid_state$status, "roster_invalid") && grepl("no rows", invalid_state$detail), "invalid roster status carries the problem")
+check(!identical(roster_missing_message, roster_invalid_message), "missing and invalid messages differ")
+
+# --- Semester comparison ------------------------------------------------------
+# syn-3 leaves, syn-2 is renamed, a new hire is added, and a retyped row gives
+# syn-1's name a new ID, which should be flagged as a possible duplicate.
+previous <- read_semester_roster(write_roster(base_roster, file.path(scratch, "compare"), "2026-3-fall.csv"))
+next_roster <- base_roster |>
+  dplyr::filter(person_id != "syn-3") |>
+  dplyr::mutate(family_name = dplyr::if_else(person_id == "syn-2", "Aanewname", family_name),
+                person_id = dplyr::if_else(person_id == "syn-1", "syn-1-retyped", person_id)) |>
+  dplyr::bind_rows(tibble::tibble(person_id = new_person_id(), full_name = "Pat Aanewhire", given_name = "Pat",
+                                  family_name = "Aanewhire", unit_code = "NURS", unit_name = unit_name_for("NURS"), is_primary = "FALSE"))
+changes <- compare_semester_rosters(previous, read_semester_roster(write_roster(next_roster, file.path(scratch, "compare"), "2027-1-spring.csv")))
+check(setequal(changes$left$person_id, c("syn-1", "syn-3")), "left lists missing person_ids")
+check(identical(changes$renamed$family_name_after, "Aanewname"), "rename detected by person_id")
+check(setequal(changes$added$given_name, c("Pat", "Zed")), "added lists new person_ids")
+check(identical(changes$possible_duplicates$person_id, "syn-1-retyped"), "new ID for an existing name is flagged")
+check(grepl("^[0-9a-f-]{36}$", new_person_id()), "new_person_id() returns a UUID")
 
 unlink(scratch, recursive = TRUE, force = TRUE)
 

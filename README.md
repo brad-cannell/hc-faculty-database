@@ -1,6 +1,6 @@
 # Harris College Key Performance Indicators
 
-This project creates and manages a lightweight relational database for tracking faculty status and related metrics in Harris College.
+This project keeps the Harris College faculty roster as one CSV file per semester and provides the Faculty Finder, a local app for searching the current roster.
 
 For day-to-day roster updates and common checks, see [GUIDE.md](GUIDE.md).
 
@@ -15,24 +15,21 @@ For day-to-day roster updates and common checks, see [GUIDE.md](GUIDE.md).
 ## 📁 Directory Structure
 
 ```         
-HC_KPIs/
-├── db/
-│   └── faculty.duckdb
-├── sql/
-│   ├── 01_people.sql
-│   ├── 02_tenure_status.sql
-│   ├── 03_graduate_faculty_status.sql
-│   ├── 04_center_affiliations.sql
-│   └── views_01_current_faculty.sql
+hc-faculty-database/
+├── app/
+│   └── app.R                              # Faculty Finder (Shiny)
 ├── R/
-│   ├── data_01_duckdb_schema.R
-│   ├── data_02_load_people.R
-│   ├── data_03_load_tenure_status.R
-│   ├── data_04_load_grad_faculty_status.R
-│   └── data_05_load_center_affiliations.R
-├── data/
-│   └── raw/
-│       └── faculty_roster_clean.csv
+│   ├── semester_roster.R                  # Read, check, and compare semester files
+│   ├── check_semester_roster.R            # Run after editing a semester file
+│   └── migrate_create_fall_2026_roster.R  # One-time: created 2026-3-fall.csv from the retired database
+├── tests/
+│   └── test_faculty_finder.R
+├── data/  ->  Dropbox "ADR Admin/HC Faculty Database/Data" (local link, not in Git)
+│   └── roster/
+│       ├── 2026-3-fall.csv
+│       └── ...
+├── GUIDE.md
+├── UI_SPEC.md
 └── README.md
 ```
 
@@ -40,262 +37,96 @@ HC_KPIs/
 
 ## 🧩 Data Model
 
-The database is organized around a **core person–status structure**:
+Since 2026-11-28 there is no database file. Each semester has one roster file in the Dropbox `Data/roster/` folder, and the files themselves are the record:
 
-- **`people`** stores one record per individual.
-- **`tenure_status`** stores one record per person per unit, with history preserved via `valid_from`/`valid_to` dates. A person with a joint appointment (e.g., KINE and LIINK) will have two rows.
-- **`graduate_faculty_status`** stores one record per person, also time-varying.
-- **`center_affiliations`** stores one record per person per center affiliation, also time-varying.
+- Being listed in a semester file means being Harris College faculty that term.
+- Each row is one faculty appointment. Someone with a joint appointment has one row per unit.
+- `person_id` never changes, so a person can be followed across semesters. A name change keeps the same `person_id`.
+- The current semester's file is the one that gets edited. Past semester files are records of what was true and can be corrected with ordinary edits.
+- The Faculty Finder reads the latest semester file and builds its tables in memory each time it starts. KPI work, such as publications by track over time, reads all the semester files.
 
-### Entity-Relationship Diagram
+File names sort in date order: `<year>-<term number>-<term>.csv`, with 1 = spring, 2 = summer, 3 = fall (for example, `2026-3-fall.csv`, `2027-1-spring.csv`). Summer terms do not get files because appointments change at the fall and spring boundaries.
 
-``` mermaid
-erDiagram
-    people {
-      TEXT person_id PK
-      TEXT first_name
-      TEXT last_name
-    }
+### Columns
 
-    tenure_status {
-      TEXT tenure_id PK
-      TEXT person_id FK
-      TEXT unit_code
-      TEXT unit_name
-      TEXT track
-      DATE valid_from
-      DATE valid_to
-      TEXT source
-      TEXT notes
-    }
+| Column                | Description                                                     |
+|-----------------------|-----------------------------------------------------------------|
+| `person_id`           | Permanent identifier; required. New hires get one from `new_person_id()`. |
+| `full_name`           | Display name                                                    |
+| `given_name`          | First name; required                                            |
+| `family_name`         | Last name; required                                             |
+| `track`               | `Tenured`, `Tenure-Track`, `Professional Practice`, or blank    |
+| `is_graduate_faculty` | `TRUE`, `FALSE`, or blank; the same on every row for one person |
+| `unit_code`           | Unit code: APHS, COSD, HCHS, KINE, LIINK, NRAN, NURS, OTD, PA, SOWO |
+| `unit_name`           | Full unit name                                                  |
+| `center_code`         | Center or institute code (for example, `CND`), or blank         |
+| `center_name`         | Full center or institute name                                   |
+| `is_primary`          | `TRUE` or `FALSE`; required when `center_code` is filled in     |
 
-    graduate_faculty_status {
-      TEXT grad_id PK
-      TEXT person_id FK
-      BOOLEAN is_graduate_faculty
-      DATE valid_from
-      DATE valid_to
-      TEXT source
-      TEXT notes
-    }
+A blank cell means the value is unknown. `R/semester_roster.R` holds every rule; the Faculty Finder and `R/check_semester_roster.R` both use it.
 
-    center_affiliations {
-      TEXT affiliation_id PK
-      TEXT person_id FK
-      TEXT center_code
-      TEXT center_name
-      BOOLEAN is_primary
-      DATE valid_from
-      DATE valid_to
-      TEXT source
-      TEXT notes
-    }
+### History
 
-    people ||--o{ tenure_status : "has tenure status"
-    people ||--o{ graduate_faculty_status : "has grad faculty status"
-    people ||--o{ center_affiliations : "has center affiliations"
-```
-
-### Table Overview
-
-| Table | Type | Description |
-|----------------|----------------|----------------------------------------|
-| `people` | Core table | Basic identifying information for each person. |
-| `tenure_status` | Core table | Time-varying track and unit for each person. One row per person per unit. |
-| `graduate_faculty_status` | Core table | Time-varying graduate faculty standing for each person. |
-| `center_affiliations` | Core table | Time-varying center affiliations. One row per person per center. |
-| `v_current_tenure` | View | Filters `tenure_status` to active rows only. |
-| `v_current_grad_faculty` | View | Filters `graduate_faculty_status` to active rows only. |
-| `v_current_center_affiliations` | View | Filters `center_affiliations` to active rows only. |
-| `v_current_faculty` | View | Joins all three tables into a single current faculty roster. |
-
-### Valid Values
-
-**`track`** (tenure_status):
-
-- `Tenured`
-- `Tenure-Track`
-- `Professional Practice`
-
-**`unit_code`** (tenure_status):
-
-- APHS, COSD, HCHS, KINE, LIINK, NRAN, NURS, OTD, PA, SOWO
+From October 2026 to 2026-11-28 the roster was loaded into a DuckDB database (`faculty.duckdb`) by loader scripts. The database never stored when a fact was true, and keeping one binary file in step across two computers was not workable, so the design was replaced. `R/migrate_create_fall_2026_roster.R` created `2026-3-fall.csv` from it, carrying over every `person_id`, and confirmed that the file matched the database's current-faculty view exactly. The loader scripts, SQL, and their tests are in the Git history before that change, and the final database backup is in Dropbox `Backups/Faculty Database Backup 2026-11-28 104108/`.
 
 ------------------------------------------------------------------------
 
 ## 🚀 Getting Started
 
-1.  **Open the project**
-
-    - Open this folder in Positron.
-
-2.  **Create the database and tables**
+1.  Open this folder in Positron.
+2.  Complete the [new computer setup](#-new-computer-setup-checklist) once per machine.
+3.  Run the Faculty Finder:
 
     ``` r
-    source("R/data_01_duckdb_schema.R")
+    renv::load()
+    shiny::runApp("app", launch.browser = TRUE)
     ```
-
-3.  **Load people**
-
-    ``` r
-    source("R/data_02_load_people.R")
-    ```
-
-4.  **Load tenure status**
-
-    ``` r
-    source("R/data_03_load_tenure_status.R")
-    ```
-
-5.  **Load graduate faculty status**
-
-    ``` r
-    source("R/data_04_load_grad_faculty_status.R")
-    ```
-
-6.  **Load center affiliations**
-
-    ``` r
-    source("R/data_05_load_center_affiliations.R")
-    ```
-
-7.  **Explore the data**
-
-    ``` r
-    library(DBI)
-    library(duckdb)
-    con <- dbConnect(duckdb::duckdb("db/faculty.duckdb"))
-    dbGetQuery(con, "SELECT * FROM v_current_faculty LIMIT 10;")
-    dbDisconnect(con)
-    ```
-
-> **Always run scripts in order** (`01` → `02` → `03` → `04` → `05`).
 
 ------------------------------------------------------------------------
 
 ## ➕ Adding or Updating Data
 
-All data flows from a single source file:
+Edit the current semester's file in Dropbox, then run the check:
 
-```         
-data/raw/faculty_roster_clean.csv
+``` r
+source("R/check_semester_roster.R")
 ```
 
-Expected columns:
-
-| Column                | Description                                     |
-|-----------------------|-------------------------------------------------|
-| `given_name`          | First name                                      |
-| `last_name`           | Last name                                       |
-| `track`               | Tenured, Tenure-Track, or Professional Practice |
-| `unit_code`           | Department code (e.g., KINE, NURS)              |
-| `unit_name`           | Full department name (optional)                 |
-| `is_graduate_faculty` | TRUE or FALSE                                   |
-| `center_code`         | Center code or short label (optional)           |
-| `center_name`         | Full center name (optional)                     |
-| `is_primary`          | TRUE or FALSE (optional, defaults to FALSE)     |
-| `is_active`           | TRUE (current), FALSE (departed), or blank      |
-
-### To update data
-
-1.  Edit `data/raw/faculty_roster_clean.csv` with the new or corrected rows.
-
-2.  Re-run the relevant loader script(s):
-
-    ``` r
-    source("R/data_02_load_people.R")
-    source("R/data_03_load_tenure_status.R")
-    source("R/data_04_load_grad_faculty_status.R")
-    source("R/data_05_load_center_affiliations.R")
-    ```
-
-3.  Verify your changes:
-
-    ``` r
-    con <- dbConnect(duckdb::duckdb("db/faculty.duckdb"))
-    dbGetQuery(con, "SELECT COUNT(*) AS n_people FROM people;")
-    dbGetQuery(con, "SELECT * FROM v_current_faculty LIMIT 10;")
-    dbDisconnect(con)
-    ```
-
-`data_02_load_people.R` is idempotent: rerunning it will not duplicate people. - Existing person + unchanged data -\> no change - Existing person + changed name formatting/casing -\> update - New person -\> insert
-
-Activity status comes from the `is_active` column. To record a departure, change the person's `is_active` to `FALSE` and keep the row; deleting a row does not mark anyone inactive. A blank `is_active` keeps the status the database already holds. See [GUIDE.md](GUIDE.md) for the full roster rules.
-
-### Joint appointments
-
-A faculty member with appointments in two units (e.g., KINE and LIINK) should appear as **two rows** in the CSV with the same name but different `unit_code` values. The loader handles this automatically.
-
-### Center affiliations
-
-Center affiliations are loaded when `center_code` is present in the source CSV. If center columns are not available yet, the center loader exits without changing data.
-
-### Updating a status (e.g., promotion)
-
-To record a change over time rather than overwriting history:
-
-1.  Set `valid_to` on the old row to the date the status ended.
-2.  Add a new row with the updated status and a new `valid_from` date.
+At the start of each semester, copy the latest file under the new semester's name and make that term's changes. [GUIDE.md](GUIDE.md#update-the-roster) has the step-by-step rules for new hires, departures, name changes, and joint appointments.
 
 ------------------------------------------------------------------------
 
 ## 💻 New Computer Setup Checklist
 
-Use this checklist when setting up the project on a different machine.
+Use this checklist when setting up the project on a different machine. No database or backup needs to be restored.
 
-1.  Install prerequisites:
-
-    - `R`
-    - `RStudio` (or your preferred IDE)
-    - `git`
+1.  Install `R`, `git`, and Positron (or your preferred IDE), and make sure Dropbox has synced the `ADR Admin/HC Faculty Database` folder.
 
 2.  Clone the repository and open the project:
 
-    - `git clone <your-repo-url>`
-    - `cd hc-faculty-database`
-    - Open the folder in Positron
-
-3.  Install required R packages:
-
-    ``` r
-    install.packages(c("DBI", "duckdb", "dplyr", "readr", "stringr", "lubridate"))
+    ``` sh
+    git clone <your-repo-url>
+    cd hc-faculty-database
     ```
 
-4.  Set up the external data and database locations using [Where the data lives](GUIDE.md#where-the-data-lives). Restore a verified database backup and create the local `data/` and `db/` links. Confirm these paths resolve:
-
-    - `data/raw/faculty_roster_clean.csv`
-    - `db/faculty.duckdb`
-
-5.  For an approved roster refresh, run the loaders in order against the existing database. Setting up another computer does not require rebuilding it:
+3.  Install the locked R packages:
 
     ``` r
-    source("R/data_01_duckdb_schema.R")
-    source("R/data_02_load_people.R")
-    source("R/data_03_load_tenure_status.R")
-    source("R/data_04_load_grad_faculty_status.R")
-    source("R/data_05_load_center_affiliations.R")
+    renv::restore()
     ```
 
-6.  Smoke-test the database:
+4.  Create the local `data` link from the project root (adjust the Dropbox location if needed):
 
-    ``` r
-    library(DBI)
-    library(duckdb)
-    con <- dbConnect(duckdb::duckdb("db/faculty.duckdb"))
-    dbGetQuery(con, "SELECT COUNT(*) AS n_people FROM people;")
-    dbGetQuery(con, "SELECT * FROM v_current_faculty LIMIT 10;")
-    dbDisconnect(con)
+    ``` sh
+    ln -s "$HOME/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database/Data" data
     ```
+
+5.  Confirm that `data/roster/` lists the semester files, then run `source("R/check_semester_roster.R")` and open the Faculty Finder.
 
 ------------------------------------------------------------------------
 
 ## Development Notes
 
-- Run scripts in numeric order (`data_01_...`, `data_02_...`, etc.).
-- Private working files live in Dropbox at `~/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database`. The ignored `data/` symlink points to its `Data/` folder.
-- The ignored `db/` symlink points to `~/Library/Application Support/hc-faculty-database/db`, outside the repo and cloud synchronization. The existing `faculty.duckdb` file is preserved there. See [GUIDE.md](GUIDE.md#where-the-data-lives) for the folder layout, local setup, and backup locations.
-- SQL files define structure; R scripts manage data loading.
-- Preserve the working database during refreshes. Rebuilding from the roster alone does not recover existing person identifiers or status history; restore a verified database backup when recovery is needed.
-- `valid_from` is set to the date the loader script is run (`Sys.Date()`). There is no `valid_from` column in the source CSV.
-- If you are using an extension such as DBCode to view `db/faculty.duckdb`, you may need to restart your IDE to see updates, especially after structural database changes.
-- `people` enforces normalized-name uniqueness (`trim` + lowercase) to prevent accidental duplicate inserts.
+- Private working files live in Dropbox at `~/Library/CloudStorage/Dropbox/ADR Admin/HC Faculty Database`. The ignored `data/` symlink points to its `Data/` folder. Keep roster data out of Git; this repository is public.
+- Plain CSV files sync safely through Dropbox. If both computers edit a semester file before syncing, Dropbox makes a conflicted copy; the Finder ignores it and `R/check_semester_roster.R` names it so the changes can be merged by hand.
+- After changing `app/app.R`, `R/semester_roster.R`, or the filter and column rules in `UI_SPEC.md`, run `Rscript tests/test_faculty_finder.R`.

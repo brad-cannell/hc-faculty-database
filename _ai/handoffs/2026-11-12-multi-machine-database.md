@@ -1,9 +1,17 @@
 # Handoff: Faculty Finder fails on second machine / multi-machine database access
 
 - Date: 2026-11-12
-- Status: Decided 2026-11-28; setup not started (see [Decision](#decision-2026-11-28))
+- Status: Implemented on the laptop 2026-11-28; Mac Studio setup and check remain (see [Implemented](#implemented-2026-11-28))
 - Machine where the problem appeared: `TCUDTFGVWWML` (works fine on Brad's laptop)
 - Nothing in the repo or file system was changed during this session except creating this file.
+
+## Implemented (2026-11-28)
+
+- Open decisions settled by Brad: being listed in a semester file means being faculty that term, so the files have no `is_active` column; file names are `<year>-<term number>-<term>.csv` (1 spring, 2 summer, 3 fall) in Dropbox `Data/roster/`, with no summer files; new hires get a `person_id` from `new_person_id()`, and no separate name-linking log is kept because the `person_id` in each file is the link.
+- `Data/roster/2026-3-fall.csv` was created by `R/migrate_create_fall_2026_roster.R`: 121 people, every `person_id` carried over from the database, and an exact match with `v_current_faculty`. The eight `is_active = FALSE` people were left out; all are on the Inactive_Retired sheet of the Dean's office position roster and none is on its HC Faculty sheet.
+- The Faculty Finder reads the latest semester file through `R/semester_roster.R`; `R/check_semester_roster.R` checks a file and compares it with the previous semester. The loader scripts, SQL, and loader tests were removed from the repository.
+- Final database backup: Dropbox `Backups/Faculty Database Backup 2026-11-28 104108/db/faculty.duckdb`, byte-identical to the working file when the migration ran.
+- Remaining: set up the Mac Studio (`renv::restore()` and the `data` link only) and confirm it shows the same 121 people; then delete the laptop's local database file and `db` link.
 
 ## Decision (2026-11-28)
 
