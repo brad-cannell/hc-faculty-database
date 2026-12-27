@@ -97,21 +97,57 @@ renv::load()
 shiny::runApp("app", launch.browser = TRUE)
 ```
 
-The app reads the latest semester file each time it starts; the R console names the file it read. It shows one row per person, with columns for last name, first name, unit, track, graduate-faculty status, and centers and institutes. A faculty member with a joint appointment or several center affiliations remains one person in the results table. For a joint appointment, the Unit and Track cells list one appointment per line, and each Unit line pairs with the Track line beside it. The Centers and institutes column lists the person's center codes (CND first), or `None`. Results are sorted by last name, then first name, so `Rivera` comes before `Rivera Campos`; select a column heading to re-sort the table.
+In Obsidian, open the command palette, choose **Terminal: Open root directory in terminal: Select**, and select the **Faculty Finder** profile. Once R prints the local address, open the **Faculty Finder** bookmark in the full-width Web Viewer. This uses the existing local session on port 3841. To stop it, press Ctrl+C in the terminal. Use one launch method at a time.
 
-Use `Find faculty` for a case-insensitive partial name search; it is the only search box, so the `Showing <n> current faculty` count always matches the table. You may select more than one Unit or Tenure track; selections within either control use OR logic, while the Unit and Tenure track controls use AND logic within the same appointment. Graduate-faculty status and `Center or institute` filter people. `Center or institute` offers All, Any center or institute, No center or institute, and each center in the current roster; a center appears there automatically once it is in the file. `Clear filters` restores the complete current roster.
+### Look up a person
+
+Check the semester in the upper right. The Finder reads the latest roster each time it starts. **Profiles** opens with the first alphabetical match selected. Choose another name in **Matching faculty** or use the up and down arrow keys in the list. In a narrow pane, type in the **Matching faculty** dropdown to locate someone within the results. This leaves the roster filters and total unchanged.
+
+Each profile shows the person’s current appointments, one unit and track per line. Expand **Appointment details** for graduate faculty status and center or institute codes. The section stays as you left it while the same person is selected. Choosing another person collapses it.
+
+### Compare people
+
+Choose **Table** to see the same people in a sortable roster. Select a column heading to sort, then use **Profile** in the first column to open a person. Returning to **Table** preserves the sort, page and scroll position and highlights the selected person’s row. Changing the search or filters starts the updated table at the top with the same sort.
+
+Each person appears once. Read the Unit and Track columns line by line for joint appointments. The Centers and institutes column lists all recorded codes with CND first, or `None` if there are no recorded affiliations.
+
+### Narrow the results
+
+Use **Find faculty** to search by part of a name, regardless of capitalization. Try a first name, a last name, `First Last` or `Last, First`. **Unit(s)** is always visible. Open **More filters** for tenure track, graduate faculty status and center affiliation. Closing this panel keeps your choices active. Remove any one filter using its label below the controls.
+
+You can select multiple units and tenure tracks. A person needs only one of the selected units and one of the selected tracks, both on the same appointment. All of that person’s current appointments remain visible. **Graduate faculty** includes a **Not recorded** option for missing values.
+
+Leave **Center or institute** empty to include everyone who meets the other filters. The dropdown lists centers from the current roster.
+
+- Select one or more centers to find faculty affiliated with any of them. Each person appears once, with all current appointments and affiliations.
+- Choose **Any center or institute** to find faculty with a recorded affiliation or **No center or institute** to find those without one. Either choice replaces the other center selections. Choosing a named center clears either general option.
+- Remove the last center selection to keep only the other filters. **Clear filters** resets the search and all filters.
+
+The selected person stays selected as long as they match. If they drop out, Profiles opens the first remaining alphabetical match. A search with no matches clears the profile. Clear the filters to start again with the first person.
+
+### Refresh the roster
 
 To see an edit, save the semester file and relaunch the Finder. If the app says no semester roster file was found, check that Dropbox has synced and that the `data` link exists ([Set up a new computer](#set-up-a-new-computer)). If it says the latest file has a problem, it lists each problem and line number; fix the file and relaunch.
 
 ## Run the Faculty Finder check
 
-After changing `app/app.R`, `R/semester_roster.R`, or the `UI_SPEC.md` filter or column rules, run:
+After changing the app, roster reader or interface rules, run the check from the project root using the same R version and project library as the Finder.
 
 ``` sh
-RENV_CONFIG_AUTOLOADER_ENABLED=FALSE Rscript tests/test_faculty_finder.R
+Rscript tests/test_faculty_finder.R
 ```
 
-The check compares the Finder's filters and displayed columns with independent SQL queries over the latest semester file, first as it is and then in a temporary copy with synthetic people for cases the real roster lacks: a joint appointment, extra centers, and a person with no values. It also checks the roster rules, the choice of the latest file, the semester comparison, and the missing-roster and invalid-roster messages. It prints `ALL CHECKS PASSED`, or lists each failure and exits with an error. It does not modify the Dropbox data. When a planned change alters filter or column behavior, update the test's expectations in the same change.
+On the Mac configured for Obsidian, the default `Rscript` may use a different version. This command uses the R 4.5.2 installation and library from the Faculty Finder terminal profile for this check only.
+
+``` sh
+# Run in a subshell to keep these paths local to the Finder check.
+(
+  faculty_r="/Library/Frameworks/R.framework/Versions/4.5-arm64/Resources"
+  env R_HOME="$faculty_r" DYLD_LIBRARY_PATH="$faculty_r/lib" R_LIBS="$PWD/renv/library/macos/R-4.5/aarch64-apple-darwin20" "$faculty_r/bin/exec/R" --vanilla --slave --file=tests/test_faculty_finder.R
+)
+```
+
+The check verifies the roster term, shared profile and table values, and the association between each Profile button and its person. It compares the Finder's filters and displayed columns with independent SQL queries over the latest semester file, first as it is and then in a temporary copy with synthetic people for cases the real roster lacks: a joint appointment, extra centers, and a person with no values. It also checks the roster rules, the choice of the latest file, the semester comparison, and the missing-roster and invalid-roster messages. It prints `ALL CHECKS PASSED`, or lists each failure and exits with an error. It does not modify the Dropbox data. When a planned change alters filter or column behavior, update the test's expectations in the same change.
 
 ## Troubleshooting
 

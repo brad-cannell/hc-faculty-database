@@ -13,7 +13,7 @@
 # missing-roster and invalid-roster states. It never writes to Dropbox.
 # =============================================================================
 
-required_packages <- c("DBI", "duckdb", "shiny", "dplyr", "readr", "tibble", "uuid")
+required_packages <- c("DBI", "duckdb", "shiny", "DT", "htmlwidgets", "dplyr", "purrr", "readr", "tibble", "uuid")
 missing_packages <- required_packages[!vapply(required_packages, requireNamespace, logical(1), quietly = TRUE)]
 
 if (length(missing_packages) > 0) {
@@ -121,8 +121,10 @@ sql_people <- function(con, q, units, tracks, grad, center) {
   affiliated <- "SELECT person_id FROM v_current_faculty WHERE nullif(center_code, '') IS NOT NULL"
   if (identical(center, ".any")) where <- paste0(where, " AND person_id IN (", affiliated, ")")
   if (identical(center, ".none")) where <- paste0(where, " AND person_id NOT IN (", affiliated, ")")
-  if (!center %in% c(".all", ".any", ".none")) {
-    where <- paste0(where, " AND person_id IN (SELECT person_id FROM v_current_faculty WHERE center_code = ", sql_quote(center), ")")
+  # An empty control imposes no restriction. A subquery across all units
+  # independently checks the union of named centers for each person.
+  if (length(center) && !any(center %in% c(".any", ".none"))) {
+    where <- paste0(where, " AND person_id IN (SELECT person_id FROM v_current_faculty WHERE center_code IN (", sql_in(center), "))")
   }
 
   sort(DBI::dbGetQuery(con, paste("SELECT DISTINCT person_id FROM v_current_faculty WHERE", where))$person_id)
@@ -162,19 +164,26 @@ verify_roster <- function(roster_dir, label) {
   sql_centers <- DBI::dbGetQuery(con, "SELECT center_code, any_value(nullif(center_name, '')) AS center_name
     FROM v_current_faculty WHERE nullif(center_code, '') IS NOT NULL GROUP BY center_code
     ORDER BY center_code <> 'CND', center_code")
-  expected_labels <- c("All", "Any center or institute", "No center or institute",
+  expected_labels <- c("Any center or institute", "No center or institute",
     ifelse(is.na(sql_centers$center_name), sql_centers$center_code, paste0(sql_centers$center_name, " (", sql_centers$center_code, ")")))
   choices <- center_choices(data)
   check(identical(unname(names(choices)), expected_labels), paste(label, "center choice labels and order"))
-  check(identical(unname(choices), c(".all", ".any", ".none", sql_centers$center_code)), paste(label, "center choice values"))
+  check(identical(unname(choices), c(".any", ".none", sql_centers$center_code)), paste(label, "center choice values"))
   centers <- unname(choices)
 
   # Every single filter value, every unit x track pair, then random combinations.
+  # Reuse the full roster just as the app does. Each filtered row must point
+  # back to its original person even after other names drop out of the list.
+  roster <- summarize_people(data)
   n <- 0
-  compare <- function(q = "", u = character(), t = character(), g = "All", c = ".all") {
+  compare <- function(q = "", u = character(), t = character(), g = "All", c = character()) {
     n <<- n + 1
-    ok <- identical(app_people(data, q, u, t, g, c), sql_people(con, q, u, t, g, c))
-    check(ok, sprintf("%s filter q='%s' units=[%s] tracks=[%s] grad=%s center=%s", label, q, paste(u, collapse = "|"), paste(t, collapse = "|"), g, c))
+    filtered <- filter_people(data, q, u, t, g, c, person_summary = roster)
+    profiles <- display_people(filtered, roster$person_id)
+    expected <- sql_people(con, q, u, t, g, c)
+    ok <- identical(sort(roster$person_id[profiles$key]), expected) &&
+      identical(filtered$person_id, roster$person_id[profiles$key])
+    check(ok, sprintf("%s filter q='%s' units=[%s] tracks=[%s] grad=%s centers=[%s]", label, q, paste(u, collapse = "|"), paste(t, collapse = "|"), g, paste(c, collapse = "|")))
   }
   compare()
   for (u in sql_units) compare(u = u)
@@ -182,6 +191,13 @@ verify_roster <- function(roster_dir, label) {
   for (u in sql_units) for (t in tracks) compare(u = u, t = t)
   for (g in c("Yes", "No", "Not recorded")) compare(g = g)
   for (c in centers) compare(c = c)
+  # Shiny reports NULL after clearing the last choice. Also exercise
+  # combined selections when the current semester has multiple centers.
+  compare(c = NULL)
+  if (nrow(sql_centers) > 1L) {
+    compare(c = sql_centers$center_code)
+    for (u in sql_units) compare(u = u, c = sql_centers$center_code[1:2])
+  }
   names_all <- tolower(c(data$first_name, data$last_name))
   for (q in c("a", "RIV", "  ann ", "rivera, ", "zzzz", paste(data$first_name[1], data$last_name[1]))) compare(q = q)
 
@@ -200,7 +216,7 @@ verify_roster <- function(roster_dir, label) {
   }
 
   # Displayed fields versus SQL, person by person.
-  people <- filter_people(data, "", character(), character(), "All", ".all")
+  people <- filter_people(data, "", character(), character(), "All", NULL)
   sql_display <- DBI::dbGetQuery(con, paste0("
     WITH pairs AS (
       SELECT DISTINCT person_id, ", unit_label_sql, " AS unit, coalesce(nullif(track, ''), 'Not recorded') AS track
@@ -228,6 +244,17 @@ verify_roster <- function(roster_dir, label) {
   # Default order: last name, then first name.
   sql_order <- DBI::dbGetQuery(con, "SELECT DISTINCT person_id, lower(last_name) l, lower(first_name) f FROM v_current_faculty ORDER BY l, f")$person_id
   check(identical(people$person_id, sql_order), paste(label, "default sort order"))
+
+  # Check the two views against the same SQL-verified roster without printing
+  # personal data or saving a copy of the table.
+  profiles <- display_people(people, people$person_id)
+  grid <- table_rows(profiles)
+  check(identical(grid$sort_order, profiles$key), paste(label, "shared profile and table order"))
+  check(identical(grid$Unit, profiles$units) && identical(grid$Track, profiles$tracks) &&
+          identical(grid$`Graduate faculty`, profiles$graduate_status) &&
+          identical(grid$`Centers and institutes`, profiles$centers), paste(label, "shared appointment details"))
+  check(!"person_id" %in% c(names(profiles), names(grid)), paste(label, "source IDs excluded"))
+  check(nrow(table_rows(profiles[0, ])) == 0L, paste(label, "empty results clear both modes"))
 
   cat(sprintf("%s: %d people, %d filter comparisons\n", label, nrow(people), n))
   data
@@ -258,7 +285,7 @@ write_roster(dplyr::bind_rows(real_roster, synthetic_rows), synthetic_dir, basen
 syn_data <- verify_roster(synthetic_dir, "synthetic")
 
 # Specific expectations the generic comparison cannot express.
-syn_people <- filter_people(syn_data, "", character(), character(), "All", ".all")
+syn_people <- filter_people(syn_data, "", character(), character(), "All", NULL)
 joint <- syn_people[syn_people$person_id == "syn-1", ]
 check(nrow(joint) == 1, "joint appointment is one row")
 check(identical(joint$units, paste(sprintf("%s (%s)", units$unit_name, units$unit_code), collapse = "\n")), "joint units: one line each, NURS first")
@@ -268,9 +295,32 @@ check(identical(syn_people$centers[syn_people$person_id == "syn-2"], "ABC"), "un
 none_row <- syn_people[syn_people$person_id == "syn-3", ]
 check(identical(c(none_row$units, none_row$tracks, none_row$graduate_status, none_row$centers), c("Not recorded", "Not recorded", "Not recorded", "None")), "person with no records")
 nurs <- sprintf("%s (%s)", unit_name_for("NURS"), "NURS")
-check(!"syn-1" %in% filter_people(syn_data, "", nurs, "Professional Practice", "All", ".all")$person_id, "same-appointment rule excludes NURS x Professional Practice")
+check(!"syn-1" %in% filter_people(syn_data, "", nurs, "Professional Practice", "All", NULL)$person_id, "same-appointment rule excludes NURS x Professional Practice")
 check("syn-1" %in% filter_people(syn_data, "", nurs, "Tenured", "All", "ZZI")$person_id, "NURS x Tenured x ZZI finds joint person")
-check(identical(unname(names(center_choices(syn_data)))[4:6], c("Center for Neurodegenerative Disease (CND)", "ABC", "Zeta Test Institute (ZZI)")), "synthetic dropdown order")
+check(identical(unname(names(center_choices(syn_data)))[3:5], c("Center for Neurodegenerative Disease (CND)", "ABC", "Zeta Test Institute (ZZI)")), "synthetic dropdown order")
+
+# Restrict these assertions to fictional people so they stay deterministic
+# as the live roster gains new affiliations and people change units.
+example_data <- dplyr::filter(syn_data, person_id %in% synthetic_rows$person_id)
+either <- filter_people(example_data, "", nurs, NULL, "All", c("ABC", "ZZI"))
+check(identical(sort(either$person_id), c("syn-1", "syn-2")), "either named center matches across units")
+check(identical(either$centers[either$person_id == "syn-1"], "CND; ZZI"), "unselected affiliation remains visible")
+both <- filter_people(example_data, "", NULL, NULL, "All", c("CND", "ZZI"))
+check(identical(both$person_id, "syn-1"), "two matching centers count once")
+check(identical(app_people(example_data, "", NULL, NULL, "All", ".none"), "syn-3"), "no recorded affiliation")
+check(identical(app_people(example_data, "", NULL, NULL, "All", ".any"), c("syn-1", "syn-2")), "any recorded affiliation")
+
+# Even though the file validator flags identical names, exercise them in
+# memory to ensure buttons are bound by internal identity, never by name.
+same_name <- summarize_people(example_data) |>
+  dplyr::mutate(first_name = "Pat", last_name = "A & B")
+reversed <- display_people(same_name[2:1, ], same_name$person_id)
+buttons <- table_rows(reversed)$Profile
+check(identical(reversed$key, c(2L, 1L)), "same names retain distinct keys after reordering")
+check(grepl('data-key="2"', buttons[1], fixed = TRUE) &&
+        grepl('data-key="1"', buttons[2], fixed = TRUE), "buttons retain the right person")
+check(all(grepl('aria-label="View Profile for Pat A &amp; B"', buttons, fixed = TRUE)),
+      "profile actions have escaped accessible names")
 
 # --- Roster validation --------------------------------------------------------
 # Each case breaks one rule in a copy of the synthetic roster and expects
@@ -303,6 +353,7 @@ write_roster(dplyr::filter(base_roster, person_id != "syn-3"), order_dir, "2027-
 write_roster(base_roster[0, ], order_dir, "2027-1-spring (Brad's conflicted copy).csv")
 order_state <- read_current_faculty(order_dir)
 check(identical(order_state$source_file, "2027-1-spring.csv"), "latest semester file is read")
+check(identical(order_state$term, "Spring 2027"), "visible term reflects the loaded semester")
 check(!"syn-3" %in% order_state$data$person_id, "latest file contents are used")
 check(identical(unrecognized_roster_files(order_dir), "2027-1-spring (Brad's conflicted copy).csv"), "conflicted copy is reported, not read")
 

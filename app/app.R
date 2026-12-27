@@ -1,6 +1,6 @@
 # Harris College Faculty Finder -------------------------------------------------
 #
-# Version 0 is intentionally a local, read-only interface. Editing the current
+# The Finder is intentionally a local, read-only interface. Editing the current
 # semester roster file in Dropbox remains the only approved route for changing
 # faculty data. Since 2026-11-28 the app reads the latest semester file and
 # builds its tables in memory each time it starts, so there is no database
@@ -23,9 +23,8 @@ find_project_root <- function() {
   candidate_paths[[1L]]
 }
 
-# Sentinel values for the non-center choices in the Center or institute
-# dropdown. The leading dot keeps them from colliding with a real center code.
-center_filter_all <- ".all"
+# An empty selection includes everyone. Reserve two values for the mutually
+# exclusive affiliation options so they cannot be mistaken for named centers.
 center_filter_any <- ".any"
 center_filter_none <- ".none"
 
@@ -61,7 +60,8 @@ read_current_faculty <- function(roster_dir) {
     list(
       status = "ready",
       data = build_current_faculty(read_semester_roster(latest$path)),
-      source_file = latest$file
+      source_file = latest$file,
+      term = paste(tools::toTitleCase(latest$term), latest$year)
     ),
     error = function(error) list(status = "roster_invalid", detail = conditionMessage(error))
   )
@@ -127,8 +127,8 @@ center_choices <- function(current_faculty) {
 
   c(
     stats::setNames(
-      c(center_filter_all, center_filter_any, center_filter_none),
-      c("All", "Any center or institute", "No center or institute")
+      c(center_filter_any, center_filter_none),
+      c("Any center or institute", "No center or institute")
     ),
     stats::setNames(center_codes, center_labels)
   )
@@ -199,23 +199,25 @@ summarize_people <- function(current_faculty) {
   summary[order(summary$sort_last, summary$sort_first), , drop = FALSE]
 }
 
-#' Filter current faculty using the Version 0 Finder contract.
+#' Filter current faculty for the Finder.
 #'
 #' @param current_faculty Appointment-level current-faculty data.
 #' @param name_query Optional case-insensitive partial name search.
 #' @param selected_units Visible unit labels selected by the user.
 #' @param selected_tracks Tenure tracks selected by the user.
 #' @param graduate_filter Graduate-faculty control value.
-#' @param center_filter Center or institute control value: a sentinel
-#'   (`center_filter_all`, `center_filter_any`, `center_filter_none`) or a
-#'   center code.
+#' @param center_filter Empty for all faculty, a vector of named center codes,
+#'   or one general option (`center_filter_any` or `center_filter_none`).
+#' @param person_summary Full alphabetical roster. The app builds it once at
+#'   startup because filtering never changes which appointments are displayed.
 #' @return A filtered person-level data frame.
 #' @details Unit and Tenure Track are matched on the same current appointment,
 #'   then every current appointment is shown for each accepted person. Center
 #'   affiliation is a person-level property, so it is checked against all of
 #'   the person's current rows rather than the unit-and-track matches.
-filter_people <- function(current_faculty, name_query, selected_units, selected_tracks, graduate_filter, center_filter) {
-  person_summary <- summarize_people(current_faculty)
+filter_people <- function(current_faculty, name_query, selected_units, selected_tracks,
+                          graduate_filter, center_filter,
+                          person_summary = summarize_people(current_faculty)) {
   matched_appointments <- current_faculty
 
   if (nzchar(trimws(name_query))) {
@@ -245,17 +247,21 @@ filter_people <- function(current_faculty, name_query, selected_units, selected_
     person_summary <- person_summary[person_summary$graduate_status == graduate_filter, , drop = FALSE]
   }
 
-  if (!is.null(center_filter) && nzchar(center_filter) && !identical(center_filter, center_filter_all)) {
-    has_center <- !is.na(current_faculty$center_code) & nzchar(current_faculty$center_code)
-    affiliated_people <- unique(current_faculty$person_id[has_center])
+  # UI_SPEC.md treats affiliations as person-level. Test against the full
+  # roster so a match in another unit counts. Filter the existing summary by
+  # membership so matching two centers cannot duplicate a person or hide an
+  # unselected affiliation.
+  if (length(center_filter) > 0L) {
+    affiliations <- current_faculty |>
+      dplyr::filter(!is.na(center_code), nzchar(center_code))
 
-    if (identical(center_filter, center_filter_any)) {
-      person_summary <- person_summary[person_summary$person_id %in% affiliated_people, , drop = FALSE]
-    } else if (identical(center_filter, center_filter_none)) {
-      person_summary <- person_summary[!person_summary$person_id %in% affiliated_people, , drop = FALSE]
+    if (identical(center_filter, center_filter_none)) {
+      person_summary <- dplyr::anti_join(person_summary, affiliations, by = "person_id")
     } else {
-      center_people <- unique(current_faculty$person_id[has_center & current_faculty$center_code == center_filter])
-      person_summary <- person_summary[person_summary$person_id %in% center_people, , drop = FALSE]
+      if (!identical(center_filter, center_filter_any)) {
+        affiliations <- dplyr::filter(affiliations, center_code %in% .env$center_filter)
+      }
+      person_summary <- dplyr::semi_join(person_summary, affiliations, by = "person_id")
     }
   }
 
@@ -268,35 +274,164 @@ project_root <- find_project_root()
 source(file.path(project_root, "R", "semester_roster.R"), local = FALSE)
 roster_dir <- file.path(project_root, "data", "roster")
 
+#' Prepare a common display model for Profiles and Table.
+#'
+#' @param people Filtered person summaries in alphabetical order.
+#' @param roster_ids All person IDs in the session's original alphabetical order.
+#' @return Display fields and a stable row number, with no source identifiers.
+#' @details Row numbers are assigned against the entire roster. A name change
+#'   in the search box or a new table sort must never redirect a Profile button.
+display_people <- function(people, roster_ids) {
+  people |>
+    dplyr::transmute(
+      key = match(person_id, roster_ids),
+      first_name, last_name, units, tracks, graduate_status, centers
+    )
+}
+
+#' Build the sortable roster with an accessible action in its first column.
+#'
+#' @param people Rows from display_people().
+#' @return A data frame suitable for DT, including a hidden alphabetical rank.
+#' @details htmltools escapes the name in the button label. DT escapes all
+#'   other columns so roster text can be selected and copied safely.
+table_rows <- function(people) {
+  actions <- purrr::pmap_chr(
+    people[c("key", "first_name", "last_name")],
+    function(key, first_name, last_name) {
+      as.character(shiny::tags$button(
+        type = "button", class = "open-profile", `data-key` = key,
+        `aria-label` = paste("View Profile for", first_name, last_name), "Profile"
+      ))
+    }
+  )
+  people |>
+    dplyr::transmute(
+      Profile = actions, `Last name` = last_name, `First name` = first_name,
+      Unit = units, Track = tracks, `Graduate faculty` = graduate_status,
+      `Centers and institutes` = centers, sort_order = key
+    )
+}
+
+# Keep both panels mounted. Switching views should preserve the table page
+# and scrolling, and leave the native appointment disclosure undisturbed.
 ui <- shiny::fluidPage(
   shiny::tags$head(
     shiny::tags$title("Harris College Faculty Finder"),
-    # Unit and Track cells hold one appointment per line. Rendering the
-    # newlines with CSS keeps DT's HTML escaping on for all cell text. "pre"
-    # (not "pre-line") also stops long values such as "Professional Practice"
-    # from wrapping, which would break the line-for-line Unit/Track pairing.
-    shiny::tags$style(".multi-line { white-space: pre; }")
+    shiny::includeCSS(file.path(project_root, "app", "finder.css"))
   ),
-  shiny::titlePanel("Harris College Faculty Finder"),
-  shiny::tags$h2("Current roster"),
-  shiny::fluidRow(
-    shiny::column(
-      width = 4,
-      shiny::textInput("name_query", "Find faculty", placeholder = "Search by first or last name"),
-      shiny::selectizeInput("unit_filter", "Unit(s)", choices = character(), multiple = TRUE),
-      shiny::selectizeInput("track_filter", "Tenure track", choices = character(), multiple = TRUE)
+  shiny::tags$header(
+    shiny::div(class = "brand-mark", `aria-hidden` = "true", shiny::icon("users")),
+    shiny::div(
+      shiny::div(class = "college", "Harris College"),
+      shiny::h1("Faculty Finder")
     ),
-    shiny::column(
-      width = 4,
-      shiny::radioButtons("graduate_filter", "Graduate faculty", choices = c("All", "Yes", "No", "Not recorded"), selected = "All", inline = TRUE),
-      # Center choices are filled in from the roster once it loads.
-      shiny::selectInput("center_filter", "Center or institute", choices = c("All" = center_filter_all), selected = center_filter_all),
-      shiny::actionButton("clear_filters", "Clear filters", class = "btn-default")
+    shiny::textOutput("roster_term", inline = TRUE)
+  ),
+  shiny::tags$main(
+    shiny::uiOutput("roster_status"),
+    shiny::div(
+      id = "finder", hidden = NA,
+      shiny::tags$section(
+        class = "filters panel-box", `aria-label` = "Search and filter the current roster",
+        shiny::div(
+          class = "tools",
+          shiny::textInput("name_query", "Find faculty", placeholder = "First or last name"),
+          shiny::selectizeInput("unit_filter", "Unit(s)", choices = character(), multiple = TRUE,
+                                options = list(placeholder = "All units")),
+          shiny::tags$button(
+            type = "button", id = "more", `aria-expanded` = "false", `aria-controls` = "extra",
+            shiny::icon("sliders"), "More filters", shiny::icon("chevron-down")
+          ),
+          shiny::actionButton("clear_filters", "Clear filters")
+        ),
+        shiny::div(
+          id = "extra", hidden = NA,
+          shiny::selectizeInput("track_filter", "Tenure track", choices = character(), multiple = TRUE,
+                                options = list(placeholder = "All tracks")),
+          shiny::selectInput("graduate_filter", "Graduate faculty",
+                             choices = c("All", "Yes", "No", "Not recorded"), selectize = FALSE),
+          # Resolve incompatible selections before Selectize sends the change to
+          # Shiny. The newly added choice wins even when inserted between chips.
+          # Remove silently from a copy so Shiny receives one coherent selection.
+          shiny::selectizeInput(
+            "center_filter", "Center or institute",
+            choices = character(), multiple = TRUE,
+            options = list(
+              placeholder = "All affiliations",
+              plugins = list("remove_button"),
+              onItemAdd = I(sprintf(
+                "function(value) {
+                   const general = ['%s', '%s'];
+                   this.items.slice().forEach(item => {
+                     if (item !== value && (general.includes(value) || general.includes(item))) {
+                       this.removeItem(item, true);
+                     }
+                   });
+                 }",
+                center_filter_any, center_filter_none
+              ))
+            )
+          )
+        ),
+        shiny::div(id = "chips", role = "group", `aria-label` = "Active filters")
+      ),
+      shiny::div(
+        class = "results-bar",
+        shiny::div(id = "result_count", role = "status"),
+        shiny::div(
+          class = "modes", role = "group", `aria-label` = "Display mode",
+          shiny::tags$button(type = "button", id = "profiles_mode", `aria-pressed` = "true",
+                            `aria-controls` = "profiles", shiny::icon("address-card"), "Profiles"),
+          shiny::tags$button(type = "button", id = "table_mode", `aria-pressed` = "false",
+                            `aria-controls` = "table_view", shiny::icon("table"), "Table")
+        )
+      ),
+      shiny::div(
+        id = "empty", class = "panel-box", hidden = NA,
+        shiny::p("No current faculty match these filters."),
+        shiny::actionButton("clear_filters_empty", "Clear filters")
+      ),
+      shiny::div(
+        id = "profiles",
+        shiny::tags$section(
+          id = "wide", class = "panel-box", `aria-labelledby` = "list_title",
+          shiny::h2(id = "list_title", "Matching faculty"),
+          shiny::div(id = "matches", role = "listbox", `aria-labelledby` = "list_title")
+        ),
+        shiny::div(
+          id = "compact",
+          shiny::selectizeInput("picker", "Matching faculty", choices = character(),
+                                options = list(maxOptions = NULL, placeholder = "Choose a faculty member"))
+        ),
+        shiny::tags$article(
+          class = "panel-box", `aria-labelledby` = "person",
+          shiny::div(
+            class = "identity",
+            shiny::div(id = "initials", `aria-hidden` = "true"),
+            shiny::div(
+              shiny::h2(id = "person", tabindex = "-1", `aria-live` = "polite"),
+              shiny::div(id = "appointments")
+            )
+          ),
+          shiny::tags$details(
+            id = "details",
+            shiny::tags$summary("Appointment details"),
+            shiny::tags$dl(
+              shiny::tags$dt("Graduate faculty"), shiny::tags$dd(id = "graduate"),
+              shiny::tags$dt("Centers and institutes"), shiny::tags$dd(id = "centers")
+            )
+          )
+        )
+      ),
+      shiny::div(
+        id = "table_view", hidden = NA, class = "panel-box",
+        role = "region", tabindex = "0", `aria-label` = "Scrollable faculty table",
+        DT::DTOutput("faculty_table")
+      )
     )
   ),
-  shiny::hr(),
-  shiny::textOutput("result_count"),
-  shiny::uiOutput("results")
+  shiny::includeScript(file.path(project_root, "app", "finder.js"))
 )
 
 server <- function(input, output, session) {
@@ -329,9 +464,9 @@ server <- function(input, output, session) {
     )))
     track_choices <- sort(unique(state$data$track[!is.na(state$data$track) & nzchar(state$data$track)]))
 
-    shiny::updateSelectizeInput(session, "unit_filter", choices = unit_choices, selected = character(0), server = TRUE)
-    shiny::updateSelectizeInput(session, "track_filter", choices = track_choices, selected = character(0), server = TRUE)
-    shiny::updateSelectInput(session, "center_filter", choices = center_choices(state$data), selected = center_filter_all)
+    shiny::updateSelectizeInput(session, "unit_filter", choices = unit_choices, selected = character(0))
+    shiny::updateSelectizeInput(session, "track_filter", choices = track_choices, selected = character(0))
+    shiny::updateSelectizeInput(session, "center_filter", choices = center_choices(state$data), selected = character())
   })
 
   #' Reset all controls to the approved Finder defaults.
@@ -343,105 +478,89 @@ server <- function(input, output, session) {
     shiny::updateTextInput(session, "name_query", value = "")
     shiny::updateSelectizeInput(session, "unit_filter", selected = character(0))
     shiny::updateSelectizeInput(session, "track_filter", selected = character(0))
-    shiny::updateRadioButtons(session, "graduate_filter", selected = "All")
-    shiny::updateSelectInput(session, "center_filter", selected = center_filter_all)
+    shiny::updateSelectInput(session, "graduate_filter", selected = "All")
+    shiny::updateSelectizeInput(session, "center_filter", selected = character())
   }
 
   shiny::observeEvent(input$clear_filters, clear_all_filters())
   shiny::observeEvent(input$clear_filters_empty, clear_all_filters())
 
-  filtered_people <- shiny::reactive({
+  # Build complete person rows before applying filters. The same alphabetical
+  # order supplies stable session-local row numbers for both display modes.
+  roster <- shiny::reactive({
+    state <- data_state()
+    shiny::req(identical(state$status, "ready"))
+    summarize_people(state$data)
+  })
+
+  matches <- shiny::reactive({
     state <- data_state()
     shiny::req(identical(state$status, "ready"))
 
-    filter_people(
+    people <- filter_people(
       current_faculty = state$data,
       name_query = input$name_query,
       selected_units = input$unit_filter,
       selected_tracks = input$track_filter,
       graduate_filter = input$graduate_filter,
-      center_filter = input$center_filter
+      center_filter = input$center_filter,
+      person_summary = roster()
+    )
+    display_people(people, roster()$person_id)
+  })
+
+  output$roster_term <- shiny::renderText({
+    state <- data_state()
+    if (identical(state$status, "ready")) state$term else ""
+  })
+
+  # Keep errors separate from a valid search with no matches. The complete
+  # technical diagnosis stays in the console. Only validation text belongs
+  # in the viewer, including the individual line numbers needed for repairs.
+  output$roster_status <- shiny::renderUI({
+    state <- data_state()
+    switch(state$status,
+      loading = shiny::div(role = "status", "Loading current faculty…"),
+      roster_missing = shiny::div(class = "alert alert-danger", role = "alert", roster_missing_message),
+      roster_invalid = shiny::div(
+        class = "alert alert-danger", role = "alert", roster_invalid_message,
+        shiny::div(class = "validation", gsub(roster_dir, "roster", state$detail, fixed = TRUE))
+      )
     )
   })
 
-  output$result_count <- shiny::renderText({
-    state <- data_state()
-
-    if (!identical(state$status, "ready") || nrow(state$data) == 0L) {
-      return("")
-    }
-
-    sprintf("Showing %d current faculty", nrow(filtered_people()))
-  })
-
-  # Render explicit empty and error states instead of an empty data table so a
-  # user is not led to assume that the roster itself contains no information.
-  output$results <- shiny::renderUI({
-    state <- data_state()
-
-    if (identical(state$status, "loading")) {
-      return(shiny::div(class = "alert alert-info", "Loading current faculty…"))
-    }
-
-    if (identical(state$status, "roster_missing")) {
-      return(shiny::div(class = "alert alert-danger", roster_missing_message))
-    }
-
-    # The validation detail is shown on screen because it names the problem
-    # and line numbers, which is what's needed to fix the file.
-    if (identical(state$status, "roster_invalid")) {
-      return(shiny::div(class = "alert alert-danger", roster_invalid_message, shiny::tags$br(), state$detail))
-    }
-
-    if (nrow(filtered_people()) == 0L) {
-      return(shiny::tagList(
-        shiny::div(class = "alert alert-info", "No current faculty match these filters."),
-        shiny::actionButton("clear_filters_empty", "Clear filters", class = "btn-default")
-      ))
-    }
-
-    DT::DTOutput("faculty_table")
-  })
-
+  # Send a single widget update for both views. A separate Shiny message
+  # can arrive before DT finishes drawing, briefly pairing a new count with
+  # the previous table. The render hook runs after the new rows are ready.
   output$faculty_table <- DT::renderDT({
-    people <- filtered_people()
-    shiny::req(nrow(people) > 0L)
-
-    display_table <- data.frame(
-      `Last name` = people$last_name,
-      `First name` = people$first_name,
-      Unit = people$units,
-      Track = people$tracks,
-      `Graduate faculty` = people$graduate_status,
-      `Centers and institutes` = people$centers,
-      # Hidden rank from the R-side last-then-first order. The browser table
-      # sorts the Last name column by this rank so tied last names fall back to
-      # first name, as UI_SPEC.md requires.
-      sort_order = seq_len(nrow(people)),
-      check.names = FALSE
-    )
-
+    people <- matches()
+    rows <- purrr::map(seq_len(nrow(people)), function(i) as.list(people[i, ]))
     DT::datatable(
-      display_table,
-      rownames = FALSE,
-      selection = "none",
-      escape = TRUE,
+      table_rows(people), rownames = FALSE, selection = "none",
+      escape = -1L, lazyRender = FALSE,
+      callback = DT::JS("window.bindFinderTable(table);"),
       options = list(
-        # "lrtip" omits DT's own search box ("f"). Find faculty is the only
-        # search control, so the Showing <n> count always matches the table.
-        dom = "lrtip",
-        pageLength = 25,
-        lengthMenu = c(10, 25, 50),
-        order = list(list(0, "asc")),
+        # Omit DT's separate search. The hidden rank gives tied last names
+        # the same first-name ordering as the full alphabetical list.
+        dom = "lrtip", pageLength = 25, lengthMenu = c(10, 25, 50),
+        order = list(list(1, "asc")),
         columnDefs = list(
-          list(targets = 0, orderData = 6),
-          list(targets = c(2, 3), className = "multi-line"),
-          list(targets = 6, visible = FALSE, searchable = FALSE)
+          list(targets = 0, orderable = FALSE, searchable = FALSE),
+          list(targets = 1, orderData = 7),
+          list(targets = c(3, 4), className = "multi-line"),
+          list(targets = 7, visible = FALSE, searchable = FALSE)
         ),
         autoWidth = FALSE
       )
-    )
+    ) |>
+      htmlwidgets::onRender(
+        "function(el, widget, rows) { window.showFinderMatches(rows); }",
+        data = rows
+      )
   }, server = FALSE)
+  # Render new results even when Profiles is open so the old roster never
+  # flashes on screen on the next switch to Table.
+  shiny::outputOptions(output, "faculty_table", suspendWhenHidden = FALSE)
 }
 
 shiny::shinyApp(ui, server)
